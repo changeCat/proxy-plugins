@@ -94,7 +94,13 @@ function phone() {
         this.raw = options.browser(req.url);
       }
       async evaluateJavaScript(js, callback) {
-        if (js === "location.origin") return new URL(this.url).origin;
+        if (js === "location.origin") {
+          if (this.portal === options.atEntry && options.entryPendingReads > 0) {
+            options.entryPendingReads--;
+            return "https://e.189.cn";
+          }
+          return new URL(this.url).origin;
+        }
         if (!callback && !js.includes("function readPortalPage")) return this.raw;
         const { balance, rows = [], ready = true } = this.portal;
         let now = 0;
@@ -424,6 +430,7 @@ test("background and tap recover at the carrier entry before asking for login", 
     p.keychain.set("china-telecom.web-session.default", "portal");
     const visited = [], presented = [];
     const labels = await p.render(false, pairing, null, null, { widget, tap: !widget, visited, presented,
+      entryPendingReads: 3,
       args: { queryParameters: { action: "refresh" } },
       portal: { url: "https://e.dlife.cn/portal/web/index.html#/login" },
       atEntry: { url: "https://e.dlife.cn/portal/web/index.html#/", balance: "4.80",

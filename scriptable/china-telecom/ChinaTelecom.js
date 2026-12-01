@@ -536,8 +536,16 @@ async function loginWebsite(interactive, webSession, view = new WebView()) {
     }
     if (openEntry) {
       await view.loadURL(webOrigin + "/index.do");
-      if (interactive && webSession === "portal" && await view.evaluateJavaScript("location.origin") === portalOrigin) {
-        await waitForPortalPage(view);
+      if (webSession === "portal") {
+        // The entry document can finish loading before its redirect to the account portal.
+        let origin;
+        for (let attempt = 0; attempt < 11; attempt++) {
+          try { origin = await view.evaluateJavaScript("location.origin"); }
+          catch (_) { origin = null; }
+          if ((origin && origin !== "null" && origin !== webOrigin) || attempt === 10) break;
+          await new Promise(resolve => Timer.schedule(200, false, resolve));
+        }
+        if (interactive && origin === portalOrigin) await waitForPortalPage(view);
       }
     }
     if (interactive) await view.present(false);

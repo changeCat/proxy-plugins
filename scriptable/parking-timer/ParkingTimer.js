@@ -402,8 +402,8 @@ function widget(state, error) {
     if (!circular) w.addText(s ? status + " " + duration(s.start, s.end ?? Date.now()) : status);
     return w;
   }
-  const pad = small ? 6 : 12;
-  w.setPadding(medium ? 4 : pad, pad + 2, medium ? 4 : pad, pad + 2);
+  const verticalPad = small ? 9 : medium ? 6 : 14;
+  w.setPadding(verticalPad, 12, verticalPad, 12);
   const bg = new LinearGradient();
   bg.colors = [new Color("#E6EFF6"), new Color("#FCFCFD")];
   bg.locations = [0, 1];
@@ -419,8 +419,13 @@ function widget(state, error) {
     t.minimumScaleFactor = 0.75;
     return t;
   }
-  const head = w.addStack();
-  head.centerAlignContent();
+  function centeredRow(parent) {
+    const row = parent.addStack();
+    row.centerAlignContent();
+    row.addSpacer();
+    return row;
+  }
+  const head = centeredRow(w);
   const icon = SFSymbol.named("parkingsign.circle.fill");
   if (icon) {
     const img = head.addImage(icon.image);
@@ -429,37 +434,49 @@ function widget(state, error) {
     head.addSpacer(6);
   }
   label(head, [state.vehicleName, status].filter(Boolean).join(" · "), small ? 11 : 13, accent, true);
+  head.addSpacer();
   w.addSpacer();
-  const body = medium ? w.addStack() : w;
-  if (medium) body.centerAlignContent();
+  const body = medium ? centeredRow(w) : w;
+  if (medium) {
+    addCar(body, 182, 96);
+    body.addSpacer(5);
+  } else {
+    const width = small ? 130 : family.startsWith("extraLarge") ? 440 : 280;
+    addCar(w, width, Math.round(width * 0.52)).centerAlignImage();
+  }
   const info = medium ? body.addStack() : w;
   if (medium) info.layoutVertically();
+  const timeRow = centeredRow(info);
   if (active && Date.now() - s.start < day) {
-    const counter = info.addDate(new Date(s.start));
+    const counter = timeRow.addDate(new Date(s.start));
     counter.applyTimerStyle();
+    counter.centerAlignText();
     counter.font = Font.semiboldSystemFont(small ? 21 : 29);
     counter.textColor = ink;
     counter.lineLimit = 1;
     counter.minimumScaleFactor = 0.65;
   } else {
-    label(info, s ? duration(s.start, s.end ?? Date.now()) : error ? "读取失败" : "暂无记录", small ? 20 : 26, ink, true);
+    label(timeRow, s ? duration(s.start, s.end ?? Date.now()) : error ? "读取失败" : "暂无记录", small ? 20 : 26, ink, true);
   }
+  timeRow.addSpacer();
   if (!small) info.addSpacer(4);
   const parkedLabel = s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
-  label(info, s ? parkedLabel + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", small ? 9 : 11, muted);
-  if (medium) {
-    body.addSpacer();
-    addCar(body, 182, 99);
-  } else {
-    const wide = family.startsWith("extraLarge");
-    const width = small ? 130 : wide ? 440 : 280;
-    addCar(w, width, Math.round(width * 0.53)).centerAlignImage();
-  }
+  const dateRow = centeredRow(info);
+  label(dateRow, s ? parkedLabel + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", small ? 9 : 11, muted);
+  dateRow.addSpacer();
+  if (medium) body.addSpacer();
   w.addSpacer();
   if (s) {
-    const place = w.addStack();
-    place.centerAlignContent();
+    const place = centeredRow(w);
+    const pin = SFSymbol.named("mappin.circle.fill");
+    if (pin) {
+      const marker = place.addImage(pin.image);
+      marker.imageSize = small ? new Size(11, 11) : new Size(14, 14);
+      marker.tintColor = accent;
+      place.addSpacer(3);
+    }
     label(place, [savedParkingZone(state)?.name || s.zone?.name, s.note].filter(Boolean).join(" · ") || s.place?.name || (s.place ? "查看停车位置" : s.locationIssue || "未取得位置"), small ? 10 : 12, ink);
+    place.addSpacer();
     if (config.widgetFamily === "medium") {
       const links = parkingLinks(state);
       if (links.walk || links.pin) place.url = links.walk || links.pin;

@@ -119,7 +119,7 @@ function readShop(kind) {
     if (!visible(el) || el.classList.contains("sub-site-loading")) return null;
     const text = el.textContent.trim();
     const fen = Math.round(Number(text) * 100);
-    return { balanceFen: /^-?\d+(?:\.\d{1,2})?$/.test(text) && Number.isSafeInteger(fen) ? { value: fen } : null };
+    return /^-?\d+(?:\.\d{1,2})?$/.test(text) && Number.isSafeInteger(fen) ? { balanceFen: { value: fen } } : null;
   }
   const tables = document.querySelectorAll("#mealInfo table.ued-table");
   if (!tables.length && !visible(document.querySelector("#remain-block"))) return null;
@@ -168,7 +168,8 @@ function readShop(kind) {
       metric.used += limit - left;
     }
   }
-  const usable = m => hasParsedRows && m.valid && Number.isSafeInteger(m.total) && Number.isSafeInteger(m.used);
+  if (!hasParsedRows) return null;
+  const usable = m => m.valid && Number.isSafeInteger(m.total) && Number.isSafeInteger(m.used);
   return {
     remainingKB: usable(totals.flow) ? { usedKB: totals.flow.used, totalKB: totals.flow.total } : null,
     voice: usable(totals.voice) ? { used: totals.voice.used, total: totals.voice.total } : null
@@ -194,7 +195,7 @@ async function readLoaded(view, kind, waitMs) {
     const confirmLoginMs = config.runsInWidget ? 720 : 2400;
     if (result && (!result.login || Date.now() - loginSince >= confirmLoginMs)) return result;
     const left = end - Date.now();
-    if (left <= 0) return { unavailable: true };
+    if (left <= 0) return { unavailable: "timeout" };
     await new Promise(resolve => Timer.schedule(Math.min(left, 180), false, resolve));
   }
 }
@@ -203,18 +204,18 @@ async function readPage(view, kind, deadline, url = kind === "balance" ? shop : 
   let timer;
   try {
     const left = deadline - Date.now();
-    if (left <= 0) return { unavailable: true };
+    if (left <= 0) return { unavailable: "timeout" };
     const limit = new Promise(resolve => {
-      timer = Timer.schedule(left, false, () => resolve({ unavailable: true }));
+      timer = Timer.schedule(left, false, () => resolve({ unavailable: "timeout" }));
     });
     const load = async () => {
       await openPage(view, url);
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return { unavailable: true };
+      if (remaining <= 0) return { unavailable: "timeout" };
       return readLoaded(view, kind, Math.min(remaining, 4500));
     };
     return await Promise.race([limit, load()]);
-  } catch (_) { return { unavailable: true }; }
+  } catch (_) { return { unavailable: "connection" }; }
   finally { timer?.invalidate(); }
 }
 
@@ -237,10 +238,10 @@ async function query(showLogin, existingView) {
   }
   let balance;
   let recovered = false;
-  const deadline = Date.now() + (config.runsInWidget ? 4500 : 24000);
+  const deadline = Date.now() + (config.runsInWidget ? 8000 : 24000);
   if (config.runsInWidget) {
     // A WebView navigation can outlive Request.timeoutInterval. Cap both pages together.
-    balance = await readPage(view, "balance", deadline - 2400);
+    balance = await readPage(view, "balance", deadline - 4000);
     if (balance.unavailable) view = new WebView();
     if (!balance.login) packages = await readPage(view, "plans", deadline);
   } else {
@@ -320,7 +321,11 @@ async function loadUsage(action) {
   } catch (_) { return { data: cached, status: "移动网厅暂不可用" }; }
   if (fresh.login) return { data: cached, status: config.runsInApp ? "请在移动网厅登录" : "后台会话不可用 · 点此刷新" };
   const missing = fields.filter(k => !validMetric(k, fresh[k]));
-  if (missing.length === fields.length) return { data: cached, status: fresh.unavailable ? "移动网厅暂不可用" : "网厅未返回可识别读数" };
+  if (missing.length === fields.length) {
+    const status = fresh.unavailable === "timeout" ? "网厅加载超时 · 点此重试" :
+      fresh.unavailable ? "网厅连接失败 · 点此重试" : "网厅未返回可识别读数";
+    return { data: cached, status };
+  }
   const latest = readCache();
   if (!interactive && ((latest.session || 0) !== (cached.session || 0) ||
       fields.some(key => Date.parse(latest[key]?.updatedAt) > started))) {

@@ -69,10 +69,10 @@ function phone() {
           querySelector(s) {
             if (s === "#unlogin" && (!state.loggedIn || elapsed < state.loginPlaceholderMs)) return node("");
             if (url === plans && s === "#remain-block") return node("");
-            if (url === shop && s === "#stc_balance" && state.balance != null) return node(state.balance);
+            if (url === shop && s === "#stc_balance" && state.balance != null) return node(elapsed < state.dataDelay ? "--" : state.balance);
             return null;
           },
-          querySelectorAll(s) { return url === plans && s === "#mealInfo table.ued-table" ? state.tables : []; }
+          querySelectorAll(s) { return url === plans && s === "#mealInfo table.ued-table" && !(elapsed < state.dataDelay) ? state.tables : []; }
         };
         return vm.runInNewContext(code, { location: new URL(url), document: doc });
       }
@@ -145,7 +145,7 @@ test("desktop respects freshness, a tap refreshes immediately, errors retain las
   p.now += 3600001;
   p.offline = true;
   const failed = await p.render();
-  assert.deepEqual(failed.labels, [...tap.labels, "移动网厅暂不可用"]);
+  assert.deepEqual(failed.labels, [...tap.labels, "网厅连接失败 · 点此重试"]);
 });
 
 test("unknown flow or invalid quantities preserve only the affected metric and its time", async () => {
@@ -277,6 +277,19 @@ test("only directed data in parsed rows produces confirmed zero general data and
   assert.equal(JSON.parse([...p.files.values()][0]).complete, true);
 });
 
+test("hourly refresh waits for actual readings after both pages display placeholders", async () => {
+  const p = phone();
+  await p.render({ app: true, choices: [0] });
+  p.now += 3600001;
+  p.dataDelay = 2700;
+  p.balance = "98.06";
+  p.tables = [meal("国内通用流量", [["国内流量", "5GB", "2GB"]])];
+  const result = await p.render();
+  assert.ok(result.labels.includes("98.06元") && result.labels.includes("3GB/5GB"));
+  assert.deepEqual(result.requested, [shop, plans]);
+  assert.equal(p.presentations, 0);
+});
+
 test("a stuck desktop navigation yields to one overall deadline and preserves successful readings", async () => {
   const p = phone();
   const initial = await p.render({ app: true, choices: [0] });
@@ -285,8 +298,8 @@ test("a stuck desktop navigation yields to one overall deadline and preserves su
   const before = p.now;
   const failed = await p.render();
   assert.deepEqual(failed.requested, [shop, plans]);
-  assert.equal(p.now - before, 4500);
-  assert.deepEqual(failed.labels, [...initial.labels, "移动网厅暂不可用"]);
+  assert.equal(p.now - before, 8000);
+  assert.deepEqual(failed.labels, [...initial.labels, "网厅加载超时 · 点此重试"]);
   p.hang = plans;
   p.balance = "2.55";
   const partial = await p.render();

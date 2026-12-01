@@ -15,17 +15,19 @@ function phone() {
     let output, widget;
     const labels = [], counters = [], rows = [], images = [], imageViews = [];
     class Stack {
+      items = [];
       addStack() { const s = new Stack(); rows.push(s); return s; }
-      addText(s) { labels.push(s); return {}; }
-      addDate(date) { return { applyTimerStyle() { counters.push(date.getTime()); } }; }
+      addText(s) { this.items.push(s); labels.push(s); return {}; }
+      addDate(date) { this.items.push("timer"); return { applyTimerStyle() { counters.push(date.getTime()); }, centerAlignText() {} }; }
       addImage(image) {
+        this.items.push(image);
         const view = { applyFittingContentMode() {}, centerAlignImage() {} };
         images.push(image);
         imageViews.push(view);
         return view;
       }
       layoutVertically() {}
-      setPadding() {} centerAlignContent() {} addSpacer() {}
+      setPadding() {} centerAlignContent() {} addSpacer(width) { this.items.push(width ?? "flex"); }
       async presentSmall() {}
     }
     class Alert {
@@ -59,7 +61,7 @@ function phone() {
       DateFormatter: class { string(d) { return d.toISOString(); } },
       ListWidget: Stack, LinearGradient: class {}, Size: class { constructor(width, height) { Object.assign(this, {width, height}); } },
       Rect: class {}, DrawContext: class { drawImageInRect(img) { this.image = img; } getImage() { return this.image; } }, Color: class {},
-      SFSymbol: { named: () => ({ image: {} }) }, Font: { systemFont() {}, semiboldSystemFont() {} },
+      SFSymbol: { named: name => ({ image: name }) }, Font: { systemFont() {}, semiboldSystemFont() {} },
       URLScheme: { forRunningScript: () => "scriptable:///run?scriptName=ParkingTimer" },
       Script: { setWidget(w) { widget = w; }, setShortcutOutput(o) { output = o; }, complete() {} }
     });
@@ -332,6 +334,19 @@ test("every family displays the selected car, with dedicated space in home scree
     const index = images.indexOf(car);
     assert.ok(index >= 0 && imageViews[index].imageSize.width >= minWidth, family);
     assert.ok(new URL(widget.url).searchParams.has("daddr"), family);
+  }
+});
+
+test("the heading, timer and pinned location have flexible space on both sides", async () => {
+  const p = phone();
+  await p.run("start");
+  for (const family of ["small", "medium", "large"]) {
+    const { rows } = await p.run(null, null, "", family);
+    for (const item of ["parkingsign.circle.fill", "timer", "mappin.circle.fill"]) {
+      const row = rows.find(row => row.items.includes(item));
+      assert.equal(row.items[0], "flex");
+      assert.equal(row.items.at(-1), "flex");
+    }
   }
 });
 
