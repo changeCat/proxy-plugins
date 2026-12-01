@@ -382,9 +382,9 @@ test("mark, revisit, reclassify and remove a parking zone without changing the p
   assert.ok(!p.actions.includes("把这个车位存为常用地点"));
   assert.ok(p.actions.includes("常用停车地点"));
   const w = await p.run();
-  assert.ok(w.labels.includes("包月停车"));
+  assert.ok(w.labels.some(text => text.startsWith("包月停车 · ")));
   assert.ok(w.labels.includes("小区地库"));
-  assert.deepEqual(w.counters, []);
+  assert.deepEqual(w.counters, [p.state().active.start]);
   await p.run("manual-stop");
   p.gps = () => ({ latitude: 31.00035, longitude: 121, horizontalAccuracy: 12 });
   await p.run("start");
@@ -394,11 +394,12 @@ test("mark, revisit, reclassify and remove a parking zone without changing the p
   assert.match(finished.output, /包月停车 · 小区地库/);
   assert.doesNotMatch(finished.output, /上次停车 \d+:/);
   assert.deepEqual((await p.run()).counters, []);
+  assert.ok((await p.run()).labels.includes("0:01:00"));
   await p.run("start");
   const since = p.state().active.start;
   await p.run(null, ["常用停车地点", "小区地库 · 包月 · 当前停车", "编辑名称和停车方式", "保存为免费"], "公司车库");
   assert.equal(p.state().zones.length, 1);
-  assert.ok((await p.run()).labels.includes("免费停车"));
+  assert.ok((await p.run()).labels.some(text => text.startsWith("免费停车 · ")));
   assert.ok((await p.run()).labels.includes("公司车库"));
   await p.run(null, ["常用停车地点", "公司车库 · 免费 · 当前停车", "从常用地点移除", "确认移除"]);
   assert.deepEqual((await p.run()).counters, [since]);
@@ -445,7 +446,43 @@ test("improving a poor fix at the same coordinates recognizes the garage", async
   assert.deepEqual((await p.run()).counters, [p.now]);
   p.gps = () => ({ latitude: 31, longitude: 121, horizontalAccuracy: 8 });
   await p.run(null, ["我在车旁，重新定位", "好"]);
-  assert.ok((await p.run()).labels.includes("包月停车"));
+  assert.ok((await p.run()).labels.some(text => text.startsWith("包月停车 · ")));
+});
+
+test("a Maps parking date drives the widget, while old, future and invalid dates fall back to the automation time", async () => {
+  const pin = "maps://?ll=40,-75";
+  const p = phone();
+  const zone = { id: "home", name: "家里车库", type: "包月", lat: 40, lon: -75 };
+  const parked = p.now - 26 * 3600000;
+  p.seed({ active: null, last: null, zones: [zone] });
+  await p.run(["start", pin, new Date(parked).toISOString()]);
+  for (const size of ["small", "medium"]) {
+    const w = await p.run(null, null, "", size);
+    assert.ok(w.labels.includes("1 天 2 小时"));
+    assert.ok(w.labels.includes("家里车库"));
+  }
+  await p.run(["start", pin, new Date(p.now).toISOString()]);
+  assert.equal(p.state().active.start, parked);
+  await p.run("manual-stop");
+  const end = p.now;
+  p.now += 3600000;
+  assert.ok((await p.run()).labels.includes("1 天 2 小时"));
+  for (const date of [new Date(end - 1000).toISOString(), new Date(p.now + 10000).toISOString(), "bad date"]) {
+    await p.run(["start", pin, date]);
+    assert.deepEqual((await p.run()).counters, [p.now]);
+    await p.run("stop");
+  }
+});
+
+test("importing a Maps date only changes the current timer when applying the car location", async () => {
+  const p = phone();
+  const pin = "maps://?ll=40,-75";
+  await p.run("start");
+  const date = new Date(p.now - 7200000).toISOString();
+  await p.run([pin, date], ["只保存地点"], "家");
+  assert.equal(p.state().active.start, p.now);
+  await p.run([pin, date], ["车停在这里"], "家");
+  assert.deepEqual((await p.run()).counters, [Date.parse(date)]);
 });
 
 test("ordinary sessions switch to days and hours from 24 hours including after checkout", async () => {

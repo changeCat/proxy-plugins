@@ -218,7 +218,13 @@ async function locate(id) {
   }
 }
 
-async function start(auto, parkedLink) {
+function parkedTime(value, lastEnd, now) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())) return null;
+  const time = Date.parse(value.trim());
+  return time > (lastEnd ?? 0) && time <= now ? time : null;
+}
+
+async function start(auto, parkedLink, parkedAt) {
   const state = readState();
   if (state.active) return summary(state);
   const s = { id: UUID.string(), start: Date.now(), auto, note: "", place: null };
@@ -231,6 +237,7 @@ async function start(auto, parkedLink) {
     const latest = readState();
     if (latest.active?.id === s.id && !latest.active.place) {
       if (place) {
+        latest.active.start = parkedTime(parkedAt, latest.last?.end, s.start) ?? latest.active.start;
         latest.active.place = place;
         latest.active.zone = latest.zones?.find(zone => samePoint(gpsPoint(zone), gpsPoint(place))) ||
           matchZone(latest.zones, { ...gpsPoint(place), accuracy: 0 });
@@ -353,9 +360,7 @@ function widget(state, error) {
   }
   label(head, [state.vehicleName, active ? "停车中" : s ? "上次停车" : "停车计时"].filter(Boolean).join(" · "), 13, accent, true);
   w.addSpacer();
-  if (s?.zone?.type) {
-    label(w, s.zone.type + "停车", 25, ink, true);
-  } else if (active && Date.now() - s.start < day) {
+  if (active && Date.now() - s.start < day) {
     const counter = w.addDate(new Date(s.start));
     counter.applyTimerStyle();
     counter.font = Font.semiboldSystemFont(31);
@@ -366,7 +371,8 @@ function widget(state, error) {
     label(w, s ? duration(s.start, s.end ?? Date.now()) : error ? "读取失败" : "暂无记录", s ? 27 : 22, ink, true);
   }
   w.addSpacer(5);
-  label(w, s ? "停入 " + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", 11, muted);
+  const parkedLabel = s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
+  label(w, s ? parkedLabel + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", 11, muted);
   w.addSpacer();
   if (s) {
     const place = w.addStack();
@@ -544,7 +550,7 @@ async function sharedPin(input, coordinateSource) {
   return { ...raw, source: "shared-pin", coordinateSource };
 }
 
-async function importPin(input, coordinateSource) {
+async function importPin(input, coordinateSource, parkedAt) {
   const target = readState();
   const place = await sharedPin(input, coordinateSource);
   const form = new Alert();
@@ -577,6 +583,7 @@ async function importPin(input, coordinateSource) {
   }
   const zone = putZone(state, place, null, name || known?.name || "常用车位");
   if (apply && state.active?.id === active.id) {
+    state.active.start = parkedTime(parkedAt, state.last?.end, Date.now()) ?? state.active.start;
     state.active.place = { ...place, name: zone.name };
     state.active.zone = zone;
     delete state.active.locationIssue;
@@ -720,12 +727,12 @@ async function main() {
     const first = texts[0]?.trim() || "";
     if ((/^start$/i.test(first) && (values.length > 1 || texts.length > 1)) ||
         (/^start\s+/i.test(first) && link)) {
-      Script.setShortcutOutput(await start(true, link || ""));
+      Script.setShortcutOutput(await start(true, link || "", values[2]));
       return;
     }
     if (link || (config.runsInActionExtension && param == null)) {
       const fromShareSheet = config.runsInActionExtension && param == null && !config.runsWithSiri;
-      await importPin(link || "", fromShareSheet ? "maps-share" : "shortcut");
+      await importPin(link || "", fromShareSheet ? "maps-share" : "shortcut", values[1]);
       return;
     }
     if (param != null || typed.length) {
