@@ -215,36 +215,37 @@ test("a saved location has navigation but no calibration or overwrite actions", 
   const p = phone();
   await p.run("start");
   await p.run(null, ["查看停车落点"]);
-  assert.deepEqual(p.actions, ["查看停车落点", "步行找车", "查看停车时记录的坐标", "标记当前停车地点", "已保存的停车地点", "车位备注", "手动结束停车", "切换到租车", "预览小组件"]);
+  assert.deepEqual(p.actions, ["查看停车落点", "步行找车", "查看停车时记录的坐标", "标记当前停车地点", "已保存的停车地点", "车位备注", "手动结束停车", "切换到临时用车", "预览小组件"]);
 });
 
-test("rental CarPlay events and navigation leave the owner's garage and timer intact", async () => {
+test("another car's CarPlay events and navigation leave the owner's garage and timer intact", async () => {
   const p = phone();
   p.gps = () => ({ latitude: 40, longitude: -75, horizontalAccuracy: 5 });
   await p.run("start");
   await p.run(null, ["标记当前停车地点", "标为包月"], "自家车库");
   await p.run(null, ["车位备注", "保存"], "B2-106");
   const own = p.state().active;
-  await p.run(null, ["切换到租车"]);
+  await p.run(null, ["切换到临时用车"]);
+  assert.match((await p.run("status")).output, /临时用车 · 暂无停车记录/);
   await p.run("stop");
   p.gps = () => ({ latitude: 45, longitude: -80, horizontalAccuracy: 6 });
   await p.run("start");
   const firstRental = p.state().rental.active;
-  await p.run(null, ["标记当前停车地点", "标为免费"], "租车停车场");
+  await p.run(null, ["标记当前停车地点", "标为免费"], "公司停车场");
   await p.run(null, ["找自家车"]);
   assert.equal(new URL(p.maps.at(-1)).searchParams.get("daddr"), "40,-75");
   await p.run(null, ["步行找车"]);
   assert.equal(new URL(p.maps.at(-1)).searchParams.get("destination-place-id"), "parked-car");
-  assert.ok((await p.run()).labels.includes("租车 · 停车中"));
+  assert.ok((await p.run()).labels.includes("临时用车 · 停车中"));
   p.now += 90000;
   await p.run("stop");
   assert.equal(p.state().rental.last.id, firstRental.id);
   await p.run("start");
   const rentalID = p.state().rental.active.id;
-  await p.run(null, ["还车，切回自家车"]);
+  await p.run(null, ["切回自家车"]);
   assert.deepEqual(p.state().active, { ...own, useRecordedPlace: true });
   assert.deepEqual(p.state().zones.map(z => z.name), ["自家车库"]);
-  assert.deepEqual(p.state().rental.zones.map(z => z.name), ["租车停车场"]);
+  assert.deepEqual(p.state().rental.zones.map(z => z.name), ["公司停车场"]);
   assert.equal(p.state().rental.last.id, rentalID);
   assert.equal(p.state().rental.active, null);
   await p.run(null, ["步行找车"]);

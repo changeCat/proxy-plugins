@@ -43,7 +43,7 @@ function switchVehicle(toRental) {
   const garage = readGarage();
   if ((garage.rentalMode === true) === toRental) return;
   if (toRental) {
-    // Maps' parked-car marker can move to the rental even after switching back.
+    // Maps may keep the other car's marker after switching back.
     if (garage.active) garage.active.useRecordedPlace = true;
   } else if (garage.rental?.active) {
     const s = garage.rental.active;
@@ -69,9 +69,9 @@ function duration(start, end) {
 
 function summary(state) {
   const s = state.active || state.last;
-  if (!s) return state.rentalMode ? "租车 · 暂无停车记录" : "暂无停车记录";
+  if (!s) return state.rentalMode ? "临时用车 · 暂无停车记录" : "暂无停车记录";
   const title = state.active ? "已停 " : "上次停车 ";
-  return [state.rentalMode ? "租车" : "", s.zone ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
+  return [state.rentalMode ? "临时用车" : "", s.zone ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
     s.end != null ? "结束 " + dateText(s.end) : "", s.note,
     s.place?.name || (s.place ? "已保存停车坐标" : s.locationIssue || "未取得停车位置"),
     Number.isFinite(s.place?.accuracy) ? "系统估计定位精度约 " + Math.ceil(s.place.accuracy) + " 米" : ""].filter(Boolean).join("\n");
@@ -283,7 +283,7 @@ function widget(state, error) {
     img.tintColor = accent;
     head.addSpacer(6);
   }
-  label(head, (state.rentalMode ? "租车 · " : "") + (active ? "停车中" : s ? "上次停车" : "停车计时"), 13, accent, true);
+  label(head, (state.rentalMode ? "临时用车 · " : "") + (active ? "停车中" : s ? "上次停车" : "停车计时"), 13, accent, true);
   w.addSpacer();
   if (s?.zone) {
     label(w, s.zone.type + "停车", 25, ink, true);
@@ -524,7 +524,7 @@ async function menu(state) {
   const s = state.active || state.last;
   const actions = [];
   const alert = new Alert();
-  alert.title = state.rentalMode ? "停车计时 · 租车" : "停车计时 · 自家车";
+  alert.title = state.rentalMode ? "停车计时 · 临时用车" : "停车计时 · 自家车";
   alert.message = summary(state);
   function option(name, run) { alert.addAction(name); actions.push(run); }
   const links = parkingLinks(state);
@@ -578,7 +578,7 @@ async function menu(state) {
     const own = readGarage().active;
     if (own?.place) option("找自家车", () => Safari.open(mapURL(own)));
   }
-  option(state.rentalMode ? "还车，切回自家车" : "切换到租车", () => switchVehicle(!state.rentalMode));
+  option(state.rentalMode ? "切回自家车" : "切换到临时用车", () => switchVehicle(!state.rentalMode));
   option("预览小组件", () => widget(readState(), false).presentSmall());
   alert.addCancelAction("关闭");
   const choice = await alert.presentSheet();
