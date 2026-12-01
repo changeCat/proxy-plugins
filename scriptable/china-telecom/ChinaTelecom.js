@@ -375,7 +375,7 @@ function websiteStatus(data) {
     return config.runsInApp ? "电信网页需要登录" : "后台会话不可用 · 点此刷新";
   }
   if (states.includes("login_required")) {
-    return (states[0] === "login_required" ? "余额" : "流量") + "查询需要登录";
+    return (states[0] === "login_required" ? "余额" : "流量") + "未更新";
   }
   if (data.balanceFen.status === "ok" && data.remainingKB.status === "ok") return "电信查询成功";
   if (data.balanceFen.status === "ok" && data.remainingKB.note) return "流量：" + data.remainingKB.note;
@@ -526,8 +526,7 @@ async function portalUsage(view) {
   return data;
 }
 
-async function loginWebsite(interactive, webSession) {
-  const view = new WebView();
+async function loginWebsite(interactive, webSession, view = new WebView()) {
   try {
     let openEntry = true;
     if (interactive && webSession === "portal") {
@@ -655,18 +654,21 @@ async function loadUsage(action) {
       if (last <= Date.now() && nextRefresh > Date.now()) return { data, status: "电信查询成功", nextRefresh };
     }
     let fresh;
+    let view;
     try {
       if (action !== "login") {
         if (webSession === "portal") {
-          const view = new WebView();
+          view = new WebView();
           await view.loadURL(portalHome);
           fresh = await portalUsage(view);
         } else {
-          fresh = await websiteUsage(webSession, webSession === "browser" ? new WebView() : null);
+          if (webSession === "browser") view = new WebView();
+          fresh = await websiteUsage(webSession, view);
         }
       }
-      if (action === "login" || requiresWebsiteLogin(fresh)) {
-        const result = await loginWebsite(action === "login", webSession);
+      const states = fresh && [fresh.balanceFen.status, fresh.remainingKB.status];
+      if (action === "login" || (states.includes("login_required") && !states.includes("ok"))) {
+        const result = await loginWebsite(action === "login", webSession, view);
         if (!result.session) {
           if (result.data) {
             if (!data) data = result.data;

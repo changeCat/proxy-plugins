@@ -530,6 +530,11 @@ test("a different native session cannot replace the observed website readings", 
     url.endsWith("balance_new.do") ? JSON.stringify(balance) : '{"result":0,"items":[]}' });
   assert.ok(partial.includes("178.10元") && (quota(partial, "流量") === "20GB/150GB"));
   assert.equal(partial.at(-1), "部分数据格式无法识别");
+  const visited = [];
+  const partialAuth = await p.render(false, pairing, null, null, { visited, browser: url =>
+    url.endsWith("balance_new.do") ? JSON.stringify(balance) : '{"result":-10001}' });
+  assert.ok(partialAuth.includes("178.10元") && partialAuth.includes("流量未更新"));
+  assert.deepEqual(visited, []);
 });
 
 test("passively captured quota agrees with login and survives an unparseable update", async () => {

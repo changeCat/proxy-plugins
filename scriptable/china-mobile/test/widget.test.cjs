@@ -213,7 +213,7 @@ test("after an hour a remembered SSO login restores the shop in the widget witho
 
 test("a transient logged-out placeholder during a tap does not start login", async () => {
   const p = phone();
-  p.loginPlaceholderMs = 360;
+  p.loginPlaceholderMs = 1800;
   const result = await p.render({ app: true, tap: true });
   assert.deepEqual(result.requested, [plans, shop]);
   assert.ok(result.labels.includes("118.90元"));

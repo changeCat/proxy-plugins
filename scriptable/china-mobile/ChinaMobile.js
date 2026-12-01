@@ -107,10 +107,12 @@ function draw(data, status, nextRefresh) {
 
 // This function runs inside the official shop WebView. Only numeric readings leave it.
 function readShop(kind) {
-  if (location.origin !== "https://shop.10086.cn" || !location.pathname.startsWith("/i/")) {
-    return location.origin === "https://login.10086.cn" ? { login: true } : null;
-  }
   const visible = node => !!node?.getClientRects().length;
+  if (location.origin !== "https://shop.10086.cn" || !location.pathname.startsWith("/i/")) {
+    if (location.origin !== "https://login.10086.cn") return null;
+    const fields = document.querySelectorAll("input[type=password], input[type=tel], input[autocomplete=one-time-code], input#account");
+    return Array.from(fields).some(visible) ? { login: true } : null;
+  }
   if (visible(document.querySelector("#unlogin"))) return { login: true };
   if (kind === "balance") {
     const el = document.querySelector("#stc_balance");
@@ -189,9 +191,10 @@ async function readLoaded(view, kind, waitMs) {
     catch (_) { /* A redirect can replace the document while it is being read. */ }
     if (result?.login) loginSince ??= Date.now();
     else loginSince = null;
-    if (result && (!result.login || Date.now() - loginSince >= 720)) return result;
+    const confirmLoginMs = config.runsInWidget ? 720 : 2400;
+    if (result && (!result.login || Date.now() - loginSince >= confirmLoginMs)) return result;
     const left = end - Date.now();
-    if (left <= 0) return result || {};
+    if (left <= 0) return { unavailable: true };
     await new Promise(resolve => Timer.schedule(Math.min(left, 180), false, resolve));
   }
 }
@@ -221,10 +224,8 @@ async function query(showLogin, existingView) {
   if (showLogin) {
     if (!existingView) {
       const page = await readPage(view, "plans", Date.now() + 12000);
-      if (page.unavailable) return page;
       if (page.login) {
         const accountPage = await readPage(view, "balance", Date.now() + 12000, ssoCheck);
-        if (accountPage.unavailable) return accountPage;
         if (accountPage.balanceFen) await openPage(view, plans);
       }
     }
@@ -249,10 +250,11 @@ async function query(showLogin, existingView) {
   if ((packages?.login || balance?.login) && !balance?.balanceFen && !packages?.remainingKB && !packages?.voice) {
     if (showLogin) return { login: true };
     // The shop and the carrier's single sign-on service have separate sessions.
-    balance = await readPage(view, "balance", deadline, ssoCheck);
+    const recoveryDeadline = config.runsInWidget ? Date.now() + 4500 : deadline;
+    balance = await readPage(view, "balance", recoveryDeadline, ssoCheck);
     if (balance.login) return { login: true, view };
     if (balance.unavailable) return balance;
-    packages = await readPage(view, "plans", deadline);
+    packages = await readPage(view, "plans", recoveryDeadline);
     if (packages.login && !balance.balanceFen) return { login: true, view };
     recovered = true;
   }

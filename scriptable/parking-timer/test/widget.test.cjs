@@ -13,12 +13,13 @@ function phone() {
   let id = 0;
   options.run = async (param, choices, note = "", family = "small") => {
     let output, widget;
-    const labels = [], counters = [], rows = [];
+    const labels = [], counters = [], rows = [], images = [];
     class Stack {
       addStack() { const s = new Stack(); rows.push(s); return s; }
       addText(s) { labels.push(s); return {}; }
       addDate(date) { return { applyTimerStyle() { counters.push(date.getTime()); } }; }
-      addImage() { return {}; }
+      addImage(image) { images.push(image); return { applyFittingContentMode() {} }; }
+      layoutVertically() {}
       setPadding() {} centerAlignContent() {} addSpacer() {}
       async presentSmall() {}
     }
@@ -27,7 +28,7 @@ function phone() {
       addAction(s) { this.actions.push(s); }
       addDestructiveAction(s) { this.addAction(s); }
       addCancelAction(s) { this.cancel = s; } addTextField() {}
-      textFieldValue() { return note; }
+      textFieldValue(i) { return Array.isArray(note) ? note[i] : i === 0 ? note : ""; }
       async presentSheet() {
         options.actions = this.actions.slice();
         const name = choices.shift();
@@ -41,22 +42,25 @@ function phone() {
     await vm.runInNewContext("(async () => {" + code + "})()", {
       args: { shortcutParameter: param, ...options.shared }, config: { runsInWidget: param == null && !choices, runsInApp: !!choices && !options.shared, runsInActionExtension: !!options.shared, widgetFamily: family },
       Request: options.Request,
+      Image: { fromData: data => data }, Data: { fromBase64String: value => value },
       Device: { systemVersion: () => options.ios || "26.0" },
       Date: Clock, UUID: { string: () => String(++id) },
       FileManager: { local: () => ({ joinPath: (a,b) => a + "/" + b, libraryDirectory: () => "local", fileExists: k => db.has(k),
-        readString: k => db.get(k), writeString: (k,v) => db.set(k,v) }) },
+        readString: k => db.get(k), writeString: (k,v) => db.set(k,v), readImage: k => db.get(k),
+        writeImage: (k,v) => db.set(k,v), remove: k => db.delete(k) }) },
       Timer: { schedule(ms, repeats, callback) { const h = setTimeout(callback, options.timeout ?? ms); return { invalidate: () => clearTimeout(h) }; } },
       Location: { setAccuracyToBest() {}, current: () => options.gps(), reverseGeocode: () => options.address() },
       Safari: { open: url => options.maps.push(url) }, Alert,
       DateFormatter: class { string(d) { return d.toISOString(); } },
-      ListWidget: Stack, LinearGradient: class {}, Size: class {}, Color: class {},
+      ListWidget: Stack, LinearGradient: class {}, Size: class { constructor(width, height) { Object.assign(this, {width, height}); } },
+      Rect: class {}, DrawContext: class { drawImageInRect(img) { this.image = img; } getImage() { return this.image; } }, Color: class {},
       SFSymbol: { named: () => ({ image: {} }) }, Font: { systemFont() {}, semiboldSystemFont() {} },
       URLScheme: { forRunningScript: () => "scriptable:///run?scriptName=ParkingTimer" },
       Script: { setWidget(w) { widget = w; }, setShortcutOutput(o) { output = o; }, complete() {} }
     });
-    return { output, widget, labels, counters, rows };
+    return { output, widget, labels, counters, rows, images };
   };
-  options.state = () => JSON.parse([...db.values()][0]);
+  options.state = () => JSON.parse(db.get("local/parking-timer-v1.json"));
   options.seed = state => db.set("local/parking-timer-v1.json", JSON.stringify(state));
   return options;
 }
@@ -313,12 +317,35 @@ test("another car's CarPlay events and navigation leave the owner's garage and t
   assert.equal(p.state().last.start, own.start);
 });
 
+test("vehicle art is bundled offline, custom art is local to its car and clearing restores its default", async () => {
+  const p = phone();
+  const edit = ["管理自家车辆", "编辑车名和车图", "保存"];
+  const builtIn = (await p.run()).images.at(-1);
+  assert.match(builtIn.slice(0, 8), /^iVBORw0K$/);
+  const custom = { size: { width: 650, height: 350 } };
+  let requests = 0;
+  p.Request = class { async loadImage() { requests++; return custom; } };
+  await p.run(null, [...edit], ["黑车", "https://example.org/black.png"]);
+  assert.equal((await p.run(null, null, "", "medium")).images.at(-1), custom);
+  await p.run(null, ["管理自家车辆", "添加并切换车辆", "添加并切换"], ["蓝车", ""]);
+  const generic = (await p.run()).images.at(-1);
+  assert.notEqual(generic, builtIn);
+  await p.run(null, ["切换到临时用车"]);
+  assert.equal((await p.run()).images.at(-1), generic);
+  await p.run(null, ["管理自家车辆", "黑车"]);
+  await p.run(null, [...edit, "好"], ["黑车", "not a URL"]);
+  assert.equal((await p.run()).images.at(-1), custom);
+  await p.run(null, [...edit], ["黑车", ""]);
+  assert.equal((await p.run()).images.at(-1), builtIn);
+  assert.equal(requests, 1);
+});
+
 test("named household cars keep separate parking and navigation through CarPlay and temporary use", async () => {
   const p = phone();
   const legacy = { id: "legacy", start: p.now - 86400000, note: "B2", place: { lat: 40, lon: -75 } };
   p.seed({ active: legacy, last: null, zones: [{ id: "home", name: "老车库" }] });
   const manage = (...choices) => ["管理自家车辆", ...choices];
-  await p.run(null, manage("修改当前车名", "保存"), "白车");
+  await p.run(null, manage("编辑车名和车图", "保存"), "白车");
   await p.run(null, manage("添加并切换车辆", "添加并切换"), "蓝车");
   assert.equal((await p.run("status")).output, "蓝车 · 暂无停车记录");
   await p.run("stop");
