@@ -122,9 +122,9 @@ function summary(state) {
   const s = state.active || state.last;
   if (!s) return [state.vehicleName, "暂无停车记录"].filter(Boolean).join(" · ");
   const title = state.active ? "已停 " : "上次停车 ";
-  return [state.vehicleName, s.zone ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
+  return [state.vehicleName, s.zone?.type ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
     s.end != null ? "结束 " + dateText(s.end) : "", s.note,
-    s.place?.name || (s.place ? "已保存停车坐标" : s.locationIssue || "未取得停车位置"),
+    (!s.zone?.type && s.zone?.name) || s.place?.name || (s.place ? "已保存停车坐标" : s.locationIssue || "未取得停车位置"),
     Number.isFinite(s.place?.accuracy) ? "系统估计定位精度约 " + Math.ceil(s.place.accuracy) + " 米" : ""].filter(Boolean).join("\n");
 }
 
@@ -353,7 +353,7 @@ function widget(state, error) {
   }
   label(head, [state.vehicleName, active ? "停车中" : s ? "上次停车" : "停车计时"].filter(Boolean).join(" · "), 13, accent, true);
   w.addSpacer();
-  if (s?.zone) {
+  if (s?.zone?.type) {
     label(w, s.zone.type + "停车", 25, ink, true);
   } else if (active && Date.now() - s.start < day) {
     const counter = w.addDate(new Date(s.start));
@@ -377,7 +377,8 @@ function widget(state, error) {
       if (links.walk || links.pin) place.url = links.walk || links.pin;
     }
   }
-  w.url = URLScheme.forRunningScript();
+  const links = active && parkingLinks(state);
+  w.url = links?.walk || links?.pin || URLScheme.forRunningScript();
   w.refreshAfterDate = new Date(Date.now() + 5 * 60000);
   return w;
 }
@@ -393,7 +394,7 @@ async function savedZones() {
     return;
   }
   for (const zone of zones) {
-    list.addAction(zone.name + " · " + zone.type + (active?.zone?.id === zone.id ? " · 当前停车" : ""));
+    list.addAction(zone.name + (zone.type ? " · " + zone.type : "") + (active?.zone?.id === zone.id ? " · 当前停车" : ""));
   }
   list.addCancelAction("返回");
   const i = await list.presentSheet();
@@ -401,10 +402,8 @@ async function savedZones() {
   const zone = zones[i];
   const detail = new Alert();
   detail.title = zone.name;
-  detail.message = zone.type + "停车";
+  detail.message = zone.type ? zone.type + "停车" : "";
   detail.addAction("查看地图落点");
-  detail.addAction("驾车前往");
-  detail.addAction("步行前往");
   detail.addAction("修改名称或类型");
   detail.addDestructiveAction("取消地点标记");
   if (!zone.coordinateSource && mainlandRange(zone) && (!zone.region || zone.region === "CN")) {
@@ -413,10 +412,10 @@ async function savedZones() {
   detail.addCancelAction("关闭");
   const action = await detail.presentSheet();
   if (action < 0) return;
-  if (action < 3) return Safari.open(mapURL({ place: zone }, action === 0, action === 1 ? "d" : "w", zone.name));
-  if (action === 5) return repairShortcutZone(zone);
+  if (action === 0) return Safari.open(mapURL({ place: zone }, true, "w", zone.name));
+  if (action === 3) return repairShortcutZone(zone);
 
-  const remove = action === 4;
+  const remove = action === 2;
   const form = new Alert();
   form.title = remove ? "取消「" + zone.name + "」的标记？" : "修改停车地点";
   if (remove) {
@@ -501,7 +500,7 @@ function putZone(state, place, previous, name, choice) {
     coordinateSource: existing ? existing.coordinateSource : place.coordinateSource ||
       (place.source === "shared-pin" ? undefined : "gps"),
     name: name.trim().slice(0, 40) || place.name || "常用车库",
-    type: choice === 0 ? "免费" : "包月"
+    type: choice == null ? existing?.type || "" : choice === 0 ? "免费" : "包月"
   };
   state.zones = [...entries.filter(z => z.id !== zone.id), zone];
   return zone;
@@ -559,25 +558,15 @@ async function importPin(input, coordinateSource) {
   const active = target.active;
   form.title = "保存分享的车位";
   if (target.vehicleName) form.message = target.vehicleName;
-  form.addTextField("地点名称", "小区地库");
-  form.addAction("标为免费");
-  form.addAction("标为包月");
+  const known = target.zones?.find(zone => samePoint(gpsPoint(zone), gpsPoint(place)));
+  form.addTextField("地点名称，例如 家里车库", known?.name || "");
+  if (active) form.addAction("车停在这里");
+  form.addAction(active ? "只保存地点" : "保存地点");
   form.addCancelAction("取消");
   const choice = await form.presentAlert();
   if (choice < 0) return;
   const name = form.textFieldValue(0);
-  let apply = false;
-  if (active) {
-    const scope = new Alert();
-    scope.title = "这是当前停放的车位吗？";
-    scope.message = "本次停入 " + dateText(active.start);
-    scope.addAction("用于本次停车");
-    scope.addAction("只保存常用地点");
-    scope.addCancelAction("取消");
-    const selected = await scope.presentAlert();
-    if (selected < 0) return;
-    apply = selected === 0;
-  }
+  const apply = active && choice === 0;
   const state = readState();
   if (state.ownedId !== target.ownedId || state.rentalMode !== target.rentalMode) {
     const notice = new Alert();
@@ -586,18 +575,13 @@ async function importPin(input, coordinateSource) {
     await notice.presentAlert();
     return;
   }
-  const zone = putZone(state, place, null, name, choice);
+  const zone = putZone(state, place, null, name || known?.name || "常用车位");
   if (apply && state.active?.id === active.id) {
     state.active.place = { ...place, name: zone.name };
     state.active.zone = zone;
     delete state.active.locationIssue;
   }
   save(state);
-  const done = new Alert();
-  done.title = "已保存" + zone.type + "地点";
-  done.message = zone.name;
-  done.addAction("好");
-  await done.presentAlert();
 }
 
 async function correctParking(target) {
@@ -655,8 +639,7 @@ async function menu(state, more = false) {
     alert.message = state.active ? [where ? "停车地点：" + where : s.place ? "已记录车位坐标" : "还没有本次车位",
       "停入 " + dateText(s.start), s.note].filter(Boolean).join("\n") : "当前没有进行中的停车";
     const links = parkingLinks(state);
-    if (state.active && links.walk) option("步行找车", () => Safari.open(links.walk));
-    if (state.active && links.pin) option("查看停车落点", () => Safari.open(links.pin));
+    if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
     option(state.active ? "更正停车位置" : "记录停车位置", () => correctParking(state));
     option("更多设置", () => menu(readState(), true));
     alert.addCancelAction("关闭");
@@ -667,7 +650,6 @@ async function menu(state, more = false) {
   if (!state.active && s) {
     const links = parkingLinks(state);
     if (links.pin) option("查看上次停车位置", () => Safari.open(links.pin));
-    if (links.walk) option("步行前往上次车位", () => Safari.open(links.walk));
   }
   if (canMarkPlace(s?.place)) option(state.active ? "标记当前停车地点" : "标记上次停车地点", () => parkingZones(state));
   option("已保存的停车地点", savedZones);
@@ -730,7 +712,6 @@ async function menu(state, more = false) {
   });
   option("我的车辆", chooseOwnedCar);
   option(state.rentalMode ? "切回自家车" : "切换到临时用车", () => switchVehicle(readGarage(), !state.rentalMode));
-  option("预览小组件", () => widget(readState(), false).presentSmall());
   alert.addCancelAction("关闭");
   const choice = await alert.presentSheet();
   if (choice >= 0) await actions[choice]();
