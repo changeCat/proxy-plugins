@@ -262,7 +262,25 @@ function parkedTime(value, lastEnd, now) {
 
 async function start(auto, parkedLink, parkedAt) {
   const state = readState();
-  if (state.active) return summary(state);
+  if (state.active) {
+    if (parkedAt == null || state.active.timeFromMaps) return summary(state);
+    const time = parkedTime(parkedAt, state.last?.end, Date.now());
+    if (time == null) return "已保留原时间。请检查地图停车日期是否包含时间、晚于上次停车结束且不在未来。\n" + summary(state);
+    const place = await sharedPin(parkedLink, "shortcut");
+    const latest = readState();
+    const active = latest.active;
+    if (active?.id !== state.active.id || active.timeFromMaps) return summary(latest);
+    const current = savedParkingZone(latest) || active.zone || active.place;
+    if (!place || !current || !matchZone([current], { ...gpsPoint(place), accuracy: 0 })) {
+      return "无法确认是同一车位，已保留原时间。\n" + summary(latest);
+    }
+    // Older automatic sessions may already have a Maps time without a source flag.
+    if (active.auto && time > active.start) return summary(latest);
+    active.start = time;
+    active.timeFromMaps = true;
+    save(latest);
+    return summary(latest);
+  }
   const s = { id: UUID.string(), start: Date.now(), auto, note: "", place: null };
   state.active = s;
   save(state);
@@ -273,7 +291,11 @@ async function start(auto, parkedLink, parkedAt) {
     const latest = readState();
     if (latest.active?.id === s.id && !latest.active.place) {
       if (place) {
-        latest.active.start = parkedTime(parkedAt, latest.last?.end, s.start) ?? latest.active.start;
+        const time = parkedTime(parkedAt, latest.last?.end, s.start);
+        if (time != null) {
+          latest.active.start = time;
+          latest.active.timeFromMaps = true;
+        }
         latest.active.place = place;
         latest.active.zone = latest.zones?.find(zone => samePoint(gpsPoint(zone), gpsPoint(place))) ||
           matchZone(latest.zones, { ...gpsPoint(place), accuracy: 0 });
@@ -679,7 +701,11 @@ async function importPin(input, coordinateSource, parkedAt) {
   }
   const zone = putZone(state, place, null, name || known?.name || "常用车位");
   if (apply && state.active?.id === active.id) {
-    state.active.start = parkedTime(parkedAt, state.last?.end, Date.now()) ?? state.active.start;
+    const time = parkedTime(parkedAt, state.last?.end, Date.now());
+    if (time != null) {
+      state.active.start = time;
+      state.active.timeFromMaps = true;
+    }
     state.active.place = { ...place, name: zone.name };
     state.active.zone = zone;
     delete state.active.locationIssue;
@@ -815,8 +841,13 @@ async function menu(state) {
 async function main() {
   const param = args.shortcutParameter;
   if (!config.runsInWidget) {
-    const typed = [...(args.urls || []), ...(args.plainTexts || [])];
-    const values = Array.isArray(param) ? param : param == null ? [] : [param];
+    const typed = [...(args.urls || []), ...(param != null ? args.plainTexts || [] : [])];
+    let input = param ?? args.plainTexts;
+    if (Array.isArray(input) && input.length === 1) input = input[0];
+    if (typeof input === "string" && input.trimStart().startsWith("[")) {
+      try { input = JSON.parse(input); } catch (_) { /* Keep handling plain text inputs. */ }
+    }
+    const values = Array.isArray(input) ? input : input == null ? [] : [input];
     const texts = [...values, ...typed].map(v => typeof v === "string" ? v : v?.url || v?.URL)
       .filter(v => typeof v === "string");
     const link = texts.map(mapLink).find(Boolean);
@@ -826,12 +857,16 @@ async function main() {
       Script.setShortcutOutput(await start(true, link || "", values[2]));
       return;
     }
+    if (param == null && !link && values.length === 1 && /^(?:start|stop|status|manual-start|manual-stop)$/i.test(first)) {
+      Script.setShortcutOutput(await runCommand(first.toLowerCase()));
+      return;
+    }
     if (link || (config.runsInActionExtension && param == null)) {
       const fromShareSheet = config.runsInActionExtension && param == null && !config.runsWithSiri;
       await importPin(link || "", fromShareSheet ? "maps-share" : "shortcut", values[1]);
       return;
     }
-    if (param != null || typed.length) {
+    if (values.length || typed.length || param != null) {
       const command = (values.length ? values : typed)[0];
       Script.setShortcutOutput(await runCommand(String(command).trim().toLowerCase()));
       return;

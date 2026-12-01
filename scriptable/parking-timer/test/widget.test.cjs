@@ -539,6 +539,30 @@ test("a Maps parking date drives the widget, while old, future and invalid dates
   }
 });
 
+test("a Shortcut backfills a running manual timer once for the same garage", async () => {
+  const p = phone();
+  p.gps = () => ({ latitude: 40, longitude: -75, horizontalAccuracy: 8 });
+  await p.run("manual-start");
+  const manual = p.state().active;
+  const home = "maps://?ll=40.0001,-75";
+  const parked = p.now - 3 * 3600000;
+  const date = new Date(parked).toISOString();
+  await p.run(["start", home, ""]);
+  await p.run(["start", "maps://?ll=41,-75", date]);
+  assert.deepEqual(p.state().active, manual);
+  await p.run(JSON.stringify(["start", home, date]));
+  assert.deepEqual(p.state().active, { ...manual, start: parked, timeFromMaps: true });
+  await p.run(["start", home, new Date(parked - 3600000).toISOString()]);
+  assert.deepEqual((await p.run()).counters, [parked]);
+});
+
+test("a typed start alone still gets a GPS fix", async () => {
+  const p = phone();
+  p.shared = { plainTexts: ["start"] };
+  await p.run(null, []);
+  assert.equal(p.state().active.place.lat, 31);
+});
+
 test("importing a Maps date only changes the current timer when applying the car location", async () => {
   const p = phone();
   const pin = "maps://?ll=40,-75";
