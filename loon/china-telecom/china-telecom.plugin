@@ -1,0 +1,21 @@
+#!name = 中国电信余量
+#!desc = 为本机 Scriptable 电信查询提供账号凭据和最近的 App 余量记录
+#!author = changeCat
+#!system = iOS,iPadOS
+#!loon_version = 3.5.1(983)
+
+[Argument]
+account = input,"default",type=string,tag=账号别名
+pairing = input,"",type=string,tag=小组件配对码,desc=使用密码管理器生成至少 20 位的字母数字组合
+session = input,"",type=string,tag=本人账号查询 Cookie,desc=保存到本机后清空此输入项
+
+[Script]
+generic then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/china-telecom/telecom.js", {${account}, ${session}}) with tag="保存本人查询凭据"
+response if ${url} ~= /^https:\/\/e\.dlife\.cn\/user\/(?:balance|package_detail)\.do(?:\?|$)/ then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/china-telecom/telecom.js", {${account}}) with requires_body=true, tag="保存电信余量"
+request if ${url} ~= /^https:\/\/telecom-widget\.invalid\// then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/china-telecom/telecom.js", {${account}, ${pairing}}) with tag="读取本机电信余量"
+
+[Host]
+telecom-widget.invalid = 127.0.0.1
+
+[MitM]
+hostname = e.dlife.cn, telecom-widget.invalid
