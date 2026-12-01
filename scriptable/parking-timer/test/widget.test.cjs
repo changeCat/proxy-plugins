@@ -582,6 +582,30 @@ test("Shortcuts receives the specific date rejection or uses the supplied parkin
   assert.equal(p.state().active.start, Date.UTC(2026, 10, 30, 7, 15));
 });
 
+test("an overlapping Maps time at the same garage can be applied once without changing the test record", async () => {
+  const p = phone();
+  const time = p.now - 2 * 86400000;
+  const date = new Date(time).toISOString();
+  const action = "使用地图停入时间 · " + date;
+  const last = { id: "test", start: p.now - 70000, end: p.now - 60000 };
+  const active = { id: "current", auto: false, start: p.now, place: { lat: 40, lon: -75 }, note: "B2" };
+  p.seed({ active, last });
+  await p.run(["start", "maps://?ll=41,-75", date]);
+  assert.deepEqual(p.state(), { active, last });
+  const shortcut = ["start", "maps://?ll=40,-75", date];
+  assert.match((await p.run(shortcut)).output, /使用地图停入时间/);
+  assert.equal(p.state().active.start, active.start);
+  await p.run(null, ["关闭"]);
+  assert.equal(p.state().active.start, active.start);
+  await p.run(null, [action]);
+  assert.deepEqual(p.state().active, { ...active, start: time, timeFromMaps: true });
+  assert.deepEqual(p.state().last, last);
+  await p.run(shortcut);
+  await p.run(null, ["关闭"]);
+  assert.ok(!p.actions.includes(action));
+  assert.ok((await p.run()).labels.includes("2 天 0 小时"));
+});
+
 test("importing a Maps date only changes the current timer when applying the car location", async () => {
   const p = phone();
   const pin = "maps://?ll=40,-75";

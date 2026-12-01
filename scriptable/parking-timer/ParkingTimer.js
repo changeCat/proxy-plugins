@@ -268,29 +268,44 @@ function parkedTime(value, lastEnd, now) {
   }
   if (time > now) return { issue: "地图停入时间「" + raw + "」晚于手机当前时间「" + dateText(now) + "」，请检查日期和时区。" };
   if (lastEnd != null && time <= lastEnd) {
-    return { issue: "地图停入时间「" + raw + "」早于或等于上次停车结束时间「" + dateText(lastEnd) + "」。" };
+    return { overlap: time, issue: "地图停入时间「" + raw + "」早于或等于上次停车结束时间「" + dateText(lastEnd) + "」。" };
   }
   return { time };
+}
+
+function sameParkingPlace(state, place) {
+  const current = savedParkingZone(state) || state.active?.zone || state.active?.place;
+  return !!(current && place && matchZone([current], { ...gpsPoint(place), accuracy: 0 }));
+}
+
+function offerMapTime(active, time, place, issue) {
+  active.pendingMapTime = { time, place };
+  return issue + " 如果上次是测试记录，请在 Scriptable 里打开 ParkingTimer，选择「使用地图停入时间」。";
 }
 
 async function start(auto, parkedLink, parkedAt) {
   const state = readState();
   if (state.active) {
     if (parkedAt == null || state.active.timeFromMaps) return summary(state);
-    const { time, issue } = parkedTime(parkedAt, state.last?.end, Date.now());
-    if (issue) return "已保留原时间。" + issue + "\n" + summary(state);
+    const { time, overlap, issue } = parkedTime(parkedAt, state.last?.end, Date.now());
+    if (issue && overlap == null) return "已保留原时间。" + issue + "\n" + summary(state);
     const place = await sharedPin(parkedLink, "shortcut");
     const latest = readState();
     const active = latest.active;
     if (active?.id !== state.active.id || active.timeFromMaps) return summary(latest);
-    const current = savedParkingZone(latest) || active.zone || active.place;
-    if (!place || !current || !matchZone([current], { ...gpsPoint(place), accuracy: 0 })) {
+    if (!sameParkingPlace(latest, place)) {
       return "无法确认是同一车位，已保留原时间。\n" + summary(latest);
+    }
+    if (overlap != null) {
+      const message = offerMapTime(active, overlap, place, issue);
+      save(latest);
+      return message + "\n" + summary(latest);
     }
     // Older automatic sessions may already have a Maps time without a source flag.
     if (active.auto && time > active.start) return summary(latest);
     active.start = time;
     active.timeFromMaps = true;
+    delete active.pendingMapTime;
     save(latest);
     return summary(latest);
   }
@@ -305,8 +320,9 @@ async function start(auto, parkedLink, parkedAt) {
     const latest = readState();
     if (latest.active?.id === s.id && !latest.active.place) {
       if (place) {
-        const { time, issue } = parkedTime(parkedAt, latest.last?.end, s.start);
+        const { time, overlap, issue } = parkedTime(parkedAt, latest.last?.end, s.start);
         if (parkedAt != null) dateIssue = issue;
+        if (overlap != null) dateIssue = offerMapTime(latest.active, overlap, place, issue);
         if (time != null) {
           latest.active.start = time;
           latest.active.timeFromMaps = true;
@@ -325,6 +341,7 @@ function stop(auto) {
   const state = readState();
   if (!state.active) return summary(state);
   const s = state.active;
+  delete s.pendingMapTime;
   const end = Math.max(s.start, Date.now());
   const brief = auto && s.auto && end - s.start < shortDisconnect;
   if (!brief) state.last = { ...s, end };
@@ -720,6 +737,7 @@ async function importPin(input, coordinateSource, parkedAt) {
     if (time != null) {
       state.active.start = time;
       state.active.timeFromMaps = true;
+      delete state.active.pendingMapTime;
     }
     state.active.place = { ...place, name: zone.name };
     state.active.zone = zone;
@@ -781,6 +799,19 @@ async function menu(state) {
   alert.message = state.active ? [where ? "停车地点：" + where : s.place ? "已记录停车位置" : "还没有本次车位",
     "停入 " + dateText(s.start), s.note].filter(Boolean).join("\n") : "当前没有进行中的停车";
   function option(name, run) { alert.addAction(name); actions.push(run); }
+  const pending = state.active?.pendingMapTime;
+  if (pending && sameParkingPlace(state, pending.place)) {
+    option("使用地图停入时间 · " + dateText(pending.time), () => {
+      const current = readState();
+      if (current.active?.id !== s.id || current.active.pendingMapTime?.time !== pending.time ||
+          current.ownedId !== state.ownedId || current.rentalMode !== state.rentalMode ||
+          !sameParkingPlace(current, current.active.pendingMapTime.place)) return;
+      current.active.start = pending.time;
+      current.active.timeFromMaps = true;
+      delete current.active.pendingMapTime;
+      save(current);
+    });
+  }
   const links = parkingLinks(state);
   if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
   option(state.active ? "更正停车位置" : "选择停车地点", () => correctParking(state));
