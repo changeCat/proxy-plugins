@@ -278,9 +278,9 @@ function sameParkingPlace(state, place) {
   return !!(current && place && matchZone([current], { ...gpsPoint(place), accuracy: 0 }));
 }
 
-function offerMapTime(active, time, place, issue) {
-  active.pendingMapTime = { time, place };
-  return issue + " 如果上次是测试记录，请在 Scriptable 里打开 ParkingTimer，选择「使用地图停入时间」。";
+function offerMapTime(active, time, issue) {
+  active.pendingMapTime = { time };
+  return issue + " 如果这个时间属于当前车辆，请在 Scriptable 里打开 ParkingTimer，选择「仅校准停入时间」。";
 }
 
 async function start(auto, parkedLink, parkedAt) {
@@ -293,11 +293,10 @@ async function start(auto, parkedLink, parkedAt) {
     const latest = readState();
     const active = latest.active;
     if (active?.id !== state.active.id || active.timeFromMaps) return summary(latest);
-    if (!sameParkingPlace(latest, place)) {
-      return "无法确认是同一车位，已保留原时间。\n" + summary(latest);
-    }
-    if (overlap != null) {
-      const message = offerMapTime(active, overlap, place, issue);
+    const samePlace = sameParkingPlace(latest, place);
+    if (!samePlace || overlap != null) {
+      const reason = samePlace ? issue : "无法确认是同一车位，当前车位和时间已保留。";
+      const message = offerMapTime(active, overlap ?? time, reason);
       save(latest);
       return message + "\n" + summary(latest);
     }
@@ -319,10 +318,12 @@ async function start(auto, parkedLink, parkedAt) {
     const place = await sharedPin(parkedLink, "shortcut");
     const latest = readState();
     if (latest.active?.id === s.id && !latest.active.place) {
+      const { time, overlap, issue } = parkedTime(parkedAt, latest.last?.end, s.start);
+      if (parkedAt != null) dateIssue = issue;
+      if (overlap != null || (!place && time != null)) {
+        dateIssue = offerMapTime(latest.active, overlap ?? time, issue || "地图没有返回固定车位。");
+      }
       if (place) {
-        const { time, overlap, issue } = parkedTime(parkedAt, latest.last?.end, s.start);
-        if (parkedAt != null) dateIssue = issue;
-        if (overlap != null) dateIssue = offerMapTime(latest.active, overlap, place, issue);
         if (time != null) {
           latest.active.start = time;
           latest.active.timeFromMaps = true;
@@ -800,12 +801,11 @@ async function menu(state) {
     "停入 " + dateText(s.start), s.note].filter(Boolean).join("\n") : "当前没有进行中的停车";
   function option(name, run) { alert.addAction(name); actions.push(run); }
   const pending = state.active?.pendingMapTime;
-  if (pending && sameParkingPlace(state, pending.place)) {
-    option("使用地图停入时间 · " + dateText(pending.time), () => {
+  if (pending && Number.isSafeInteger(pending.time) && pending.time <= Date.now()) {
+    option("仅校准停入时间 · " + dateText(pending.time), () => {
       const current = readState();
       if (current.active?.id !== s.id || current.active.pendingMapTime?.time !== pending.time ||
-          current.ownedId !== state.ownedId || current.rentalMode !== state.rentalMode ||
-          !sameParkingPlace(current, current.active.pendingMapTime.place)) return;
+          current.ownedId !== state.ownedId || current.rentalMode !== state.rentalMode) return;
       current.active.start = pending.time;
       current.active.timeFromMaps = true;
       delete current.active.pendingMapTime;

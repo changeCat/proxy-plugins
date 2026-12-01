@@ -549,7 +549,7 @@ test("a Shortcut backfills a running manual timer once for the same garage", asy
   const date = new Date(parked).toISOString();
   await p.run(["start", home, ""]);
   await p.run(["start", "maps://?ll=41,-75", date]);
-  assert.deepEqual(p.state().active, manual);
+  assert.deepEqual(p.state().active, { ...manual, pendingMapTime: { time: parked } });
   await p.run(JSON.stringify(["start", home, date]));
   assert.deepEqual(p.state().active, { ...manual, start: parked, timeFromMaps: true });
   await p.run(["start", home, new Date(parked - 3600000).toISOString()]);
@@ -586,14 +586,14 @@ test("an overlapping Maps time at the same garage can be applied once without ch
   const p = phone();
   const time = p.now - 2 * 86400000;
   const date = new Date(time).toISOString();
-  const action = "使用地图停入时间 · " + date;
+  const action = "仅校准停入时间 · " + date;
   const last = { id: "test", start: p.now - 70000, end: p.now - 60000 };
   const active = { id: "current", auto: false, start: p.now, place: { lat: 40, lon: -75 }, note: "B2" };
   p.seed({ active, last });
   await p.run(["start", "maps://?ll=41,-75", date]);
-  assert.deepEqual(p.state(), { active, last });
+  assert.deepEqual(p.state(), { active: { ...active, pendingMapTime: { time } }, last });
   const shortcut = ["start", "maps://?ll=40,-75", date];
-  assert.match((await p.run(shortcut)).output, /使用地图停入时间/);
+  assert.match((await p.run(shortcut)).output, /仅校准停入时间/);
   assert.equal(p.state().active.start, active.start);
   await p.run(null, ["关闭"]);
   assert.equal(p.state().active.start, active.start);
@@ -604,6 +604,26 @@ test("an overlapping Maps time at the same garage can be applied once without ch
   await p.run(null, ["关闭"]);
   assert.ok(!p.actions.includes(action));
   assert.ok((await p.run()).labels.includes("2 天 0 小时"));
+});
+
+test("manual time correction works with a distant or missing Maps pin and preserves the current garage", async () => {
+  for (const url of ["maps://?ll=41,-75", "maps://?place-id=parked-car"]) {
+    const p = phone();
+    const time = p.now - 2 * 86400000;
+    const date = new Date(time).toISOString();
+    const place = { lat: 40, lon: -75, name: "家里车库" };
+    const zone = { ...place, id: "home" };
+    const active = { id: "today", start: p.now, auto: false, place, zone, note: "B2" };
+    const last = { id: "test", start: p.now - 120000, end: p.now - 60000 };
+    p.seed({ active, last, zones: [zone] });
+    const result = await p.run(["start", url, date]);
+    assert.match(result.output, /仅校准停入时间/);
+    await p.run(null, ["关闭"]);
+    assert.equal(p.state().active.start, p.now);
+    await p.run(null, ["仅校准停入时间 · " + date]);
+    assert.deepEqual(p.state(), { active: { ...active, start: time, timeFromMaps: true }, last, zones: [zone] });
+    assert.ok((await p.run()).labels.includes("2 天 0 小时"));
+  }
 });
 
 test("importing a Maps date only changes the current timer when applying the car location", async () => {
