@@ -70,7 +70,7 @@ async function chooseOwnedCar() {
   const cars = ownedCars(garage);
   const current = selectedCar(garage);
   const menu = new Alert();
-  menu.title = "我的车辆";
+  menu.title = "管理自家车辆";
   for (const car of cars) menu.addAction(car.name + (!garage.rentalMode && car.id === current.id ? " · 当前" : ""));
   menu.addAction("添加并切换车辆");
   if (!garage.rentalMode) menu.addAction("修改当前车名");
@@ -386,9 +386,9 @@ function widget(state, error) {
 async function savedZones() {
   const { zones = [], active } = readState();
   const list = new Alert();
-  list.title = "已保存的停车地点";
+  list.title = "常用停车地点";
   if (!zones.length) {
-    list.message = "暂无已保存地点。可以标记一次停车的落点，也可以从苹果地图导入车位。";
+    list.message = "还没有常用停车地点。停车后可以在主菜单保存车位，也可以从苹果地图分享地点给脚本。";
     list.addAction("好");
     await list.presentAlert();
     return;
@@ -403,11 +403,11 @@ async function savedZones() {
   const detail = new Alert();
   detail.title = zone.name;
   detail.message = zone.type ? zone.type + "停车" : "";
-  detail.addAction("查看地图落点");
-  detail.addAction("修改名称或类型");
-  detail.addDestructiveAction("取消地点标记");
+  detail.addAction("在地图上查看");
+  detail.addAction("编辑名称和停车方式");
+  detail.addDestructiveAction("从常用地点移除");
   if (!zone.coordinateSource && mainlandRange(zone) && (!zone.region || zone.region === "CN")) {
-    detail.addAction("使用地图 URL 原坐标");
+    detail.addAction("修正旧地点的位置偏移");
   }
   detail.addCancelAction("关闭");
   const action = await detail.presentSheet();
@@ -417,10 +417,10 @@ async function savedZones() {
 
   const remove = action === 2;
   const form = new Alert();
-  form.title = remove ? "取消「" + zone.name + "」的标记？" : "修改停车地点";
+  form.title = remove ? "从常用地点移除「" + zone.name + "」？" : "修改停车地点";
   if (remove) {
     form.message = "以后在这里停车将恢复普通计时。";
-    form.addDestructiveAction("确认取消标记");
+    form.addDestructiveAction("确认移除");
   } else {
     form.addTextField("地点名称", zone.name);
     form.addAction("保存为免费");
@@ -448,9 +448,9 @@ async function savedZones() {
 async function repairShortcutZone(zone) {
   const confirm = new Alert();
   confirm.title = "核对「" + zone.name + "」";
-  confirm.message = "这个旧地点没有记录来源。如果是从快捷指令导入，先预览原坐标，与苹果地图里的停车位置对照，吻合后再保存。";
-  confirm.addAction("预览原坐标");
-  confirm.addAction("保存原坐标");
+  confirm.message = "这个旧地点没有记录来源。如果是从快捷指令导入，先在地图上预览，与苹果地图里的停车位置对照，吻合后再保存。";
+  confirm.addAction("在地图上预览");
+  confirm.addAction("采用这个位置");
   confirm.addCancelAction("返回");
   const choice = await confirm.presentAlert();
   if (choice < 0) return;
@@ -474,11 +474,11 @@ async function repairShortcutZone(zone) {
 async function parkingZones(state) {
   const s = state.active || state.last;
   const form = new Alert();
-  form.title = "标记停车地点";
-  form.message = "标记这个车位后，约 100 米内且定位可靠时，只记录位置和停入时间。";
+  form.title = "保存常用停车地点";
+  form.message = "下次停在附近时会自动识别这个地点。请选择这里的停车方式。";
   form.addTextField("地点名称", s.zone?.name || s.place.name || "常用车库");
-  form.addAction("标为免费");
-  form.addAction("标为包月");
+  form.addAction("免费停车");
+  form.addAction("包月停车");
   form.addCancelAction("返回");
   const i = await form.presentAlert();
   if (i < 0) return;
@@ -627,34 +627,26 @@ async function correctParking(target) {
   save(state);
 }
 
-async function menu(state, more = false) {
+async function menu(state) {
   const s = state.active || state.last;
   const actions = [];
   const alert = new Alert();
-  alert.title = (more ? "更多设置 · " : "停车计时 · ") + (state.vehicleName || "自家车");
-  alert.message = summary(state);
+  alert.title = "停车计时 · " + (state.vehicleName || "自家车");
+  const savedZone = savedParkingZone(state);
+  const where = savedZone?.name || s?.zone?.name || s?.place?.name;
+  alert.message = state.active ? [where ? "停车地点：" + where : s.place ? "已记录停车位置" : "还没有本次车位",
+    "停入 " + dateText(s.start), s.note].filter(Boolean).join("\n") : "当前没有进行中的停车";
   function option(name, run) { alert.addAction(name); actions.push(run); }
-  if (!more) {
-    const where = savedParkingZone(state)?.name || s?.zone?.name || s?.place?.name;
-    alert.message = state.active ? [where ? "停车地点：" + where : s.place ? "已记录车位坐标" : "还没有本次车位",
-      "停入 " + dateText(s.start), s.note].filter(Boolean).join("\n") : "当前没有进行中的停车";
-    const links = parkingLinks(state);
-    if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
-    option(state.active ? "更正停车位置" : "记录停车位置", () => correctParking(state));
-    option("更多设置", () => menu(readState(), true));
-    alert.addCancelAction("关闭");
-    const choice = await alert.presentSheet();
-    if (choice >= 0) await actions[choice]();
-    return;
+  const links = parkingLinks(state);
+  if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
+  option(state.active ? "更正停车位置" : "选择停车地点", () => correctParking(state));
+  if (!state.active && links.pin) option("查看上次停车位置", () => Safari.open(links.pin));
+  if (canMarkPlace(s?.place) && !savedZone) {
+    option(state.active ? "把这个车位存为常用地点" : "把上次车位存为常用地点", () => parkingZones(state));
   }
-  if (!state.active && s) {
-    const links = parkingLinks(state);
-    if (links.pin) option("查看上次停车位置", () => Safari.open(links.pin));
-  }
-  if (canMarkPlace(s?.place)) option(state.active ? "标记当前停车地点" : "标记上次停车地点", () => parkingZones(state));
-  option("已保存的停车地点", savedZones);
+  option("常用停车地点", savedZones);
   if (state.active) {
-    if (!s.place || (Number.isFinite(s.place.accuracy) && s.place.accuracy > zoneRadius)) option("在车旁补定位", async () => {
+    if (!s.place || (Number.isFinite(s.place.accuracy) && s.place.accuracy > zoneRadius)) option("我在车旁，重新定位", async () => {
       if (readState().active?.id !== s.id) return;
       const issue = await locate(s.id);
       const current = readState().active;
@@ -666,9 +658,9 @@ async function menu(state, more = false) {
       result.addAction("好");
       await result.presentAlert();
     });
-    option("车位备注", async () => {
+    option("填写楼层或车位号", async () => {
       const form = new Alert();
-      form.title = "车位备注";
+      form.title = "填写楼层或车位号";
       form.addTextField("例如 B2 · D区 · 106", s.note || "");
       form.addAction("保存");
       form.addCancelAction("取消");
@@ -678,12 +670,12 @@ async function menu(state, more = false) {
       current.active.note = form.textFieldValue(0).trim().slice(0, 80);
       save(current);
     });
-    option("手动结束停车", () => {
+    option("结束本次停车", () => {
       if (readState().active?.id === s.id) stop(false);
     });
   } else {
-    option("手动开始停车", () => start(false));
-    if (s) option("撤销上次结束", () => {
+    option("用手机当前位置开始停车", () => start(false));
+    if (s) option("恢复上次停车计时", () => {
       const current = readState();
       if (current.active || current.last?.id !== s.id || current.last.end !== s.end) return;
       const restored = { ...current.last };
@@ -710,7 +702,7 @@ async function menu(state, more = false) {
       Safari.open(links.walk || links.pin);
     }
   });
-  option("我的车辆", chooseOwnedCar);
+  option("管理自家车辆", chooseOwnedCar);
   option(state.rentalMode ? "切回自家车" : "切换到临时用车", () => switchVehicle(readGarage(), !state.rentalMode));
   alert.addCancelAction("关闭");
   const choice = await alert.presentSheet();
