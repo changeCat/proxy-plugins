@@ -9,9 +9,16 @@ const day = 86400000;
 const zoneRadius = 100; // metres
 const timedOut = Symbol("timedOut");
 
-function readState() {
+function readGarage() {
   if (!fm.fileExists(file)) return { active: null, last: null };
-  const state = JSON.parse(fm.readString(file));
+  return JSON.parse(fm.readString(file));
+}
+
+function readState() {
+  const garage = readGarage();
+  const rentalMode = garage.rentalMode === true;
+  const records = rentalMode ? garage.rental || { active: null, last: null } : garage;
+  const state = { active: records.active, last: records.last, zones: records.zones, rentalMode };
   for (const key of ["active", "last"]) {
     const s = state[key];
     if (s === null) continue;
@@ -24,7 +31,27 @@ function readState() {
 }
 
 function save(state) {
-  fm.writeString(file, JSON.stringify(state));
+  const garage = readGarage();
+  if ((garage.rentalMode === true) !== state.rentalMode) return;
+  const records = { active: state.active, last: state.last, zones: state.zones };
+  if (state.rentalMode) garage.rental = records;
+  else Object.assign(garage, records);
+  fm.writeString(file, JSON.stringify(garage));
+}
+
+function switchVehicle(toRental) {
+  const garage = readGarage();
+  if ((garage.rentalMode === true) === toRental) return;
+  if (toRental) {
+    // Maps' parked-car marker can move to the rental even after switching back.
+    if (garage.active) garage.active.useRecordedPlace = true;
+  } else if (garage.rental?.active) {
+    const s = garage.rental.active;
+    garage.rental.last = { ...s, end: Math.max(s.start, Date.now()) };
+    garage.rental.active = null;
+  }
+  garage.rentalMode = toRental;
+  fm.writeString(file, JSON.stringify(garage));
 }
 
 function dateText(time) {
@@ -42,9 +69,9 @@ function duration(start, end) {
 
 function summary(state) {
   const s = state.active || state.last;
-  if (!s) return "暂无停车记录";
+  if (!s) return state.rentalMode ? "租车 · 暂无停车记录" : "暂无停车记录";
   const title = state.active ? "已停 " : "上次停车 ";
-  return [s.zone ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
+  return [state.rentalMode ? "租车" : "", s.zone ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
     s.end != null ? "结束 " + dateText(s.end) : "", s.note,
     s.place?.name || (s.place ? "已保存停车坐标" : s.locationIssue || "未取得停车位置"),
     Number.isFinite(s.place?.accuracy) ? "系统估计定位精度约 " + Math.ceil(s.place.accuracy) + " 米" : ""].filter(Boolean).join("\n");
@@ -211,6 +238,22 @@ function mapURL(s, pin = false, travelMode = "w", pinLabel = "停车位置") {
     "https://maps.apple.com/?daddr=" + pair + "&dirflg=" + travelMode;
 }
 
+function parkingLinks(state) {
+  const session = state.active || state.last;
+  const recordedPin = mapURL(session, true);
+  if (state.active && !session.useRecordedPlace && !session.place?.pinURL && session.place?.source !== "shared-pin") {
+    const [major, minor] = Device.systemVersion().split(".").map(Number);
+    if (major > 18 || (major === 18 && minor >= 4)) {
+      return {
+        pin: "https://maps.apple.com/place?place-id=parked-car",
+        walk: "https://maps.apple.com/directions?destination=Parked%20Car&destination-place-id=parked-car&mode=walking",
+        recordedPin
+      };
+    }
+  }
+  return { pin: recordedPin, walk: session?.place?.pinURL ? null : mapURL(session) };
+}
+
 function widget(state, error) {
   const w = new ListWidget();
   w.setPadding(14, 16, 13, 16);
@@ -240,7 +283,7 @@ function widget(state, error) {
     img.tintColor = accent;
     head.addSpacer(6);
   }
-  label(head, active ? "停车中" : s ? "上次停车" : "停车计时", 13, accent, true);
+  label(head, (state.rentalMode ? "租车 · " : "") + (active ? "停车中" : s ? "上次停车" : "停车计时"), 13, accent, true);
   w.addSpacer();
   if (s?.zone) {
     label(w, s.zone.type + "停车", 25, ink, true);
@@ -261,8 +304,10 @@ function widget(state, error) {
     const place = w.addStack();
     place.centerAlignContent();
     label(place, [s.zone?.name, s.note].filter(Boolean).join(" · ") || s.place?.name || (s.place ? "查看停车位置" : s.locationIssue || "未取得位置"), 12, ink);
-    const route = mapURL(s);
-    if (config.widgetFamily === "medium" && route) place.url = route;
+    if (config.widgetFamily === "medium") {
+      const links = parkingLinks(state);
+      if (links.walk || links.pin) place.url = links.walk || links.pin;
+    }
   }
   w.url = URLScheme.forRunningScript();
   w.refreshAfterDate = new Date(Date.now() + 5 * 60000);
@@ -479,13 +524,13 @@ async function menu(state) {
   const s = state.active || state.last;
   const actions = [];
   const alert = new Alert();
-  alert.title = "停车计时";
+  alert.title = state.rentalMode ? "停车计时 · 租车" : "停车计时 · 自家车";
   alert.message = summary(state);
   function option(name, run) { alert.addAction(name); actions.push(run); }
-  if (mapURL(s)) {
-    option("查看停车落点", () => Safari.open(mapURL(s, true)));
-    if (!s.place.pinURL) option("步行找车", () => Safari.open(mapURL(s)));
-  }
+  const links = parkingLinks(state);
+  if (links.pin) option("查看停车落点", () => Safari.open(links.pin));
+  if (links.walk) option("步行找车", () => Safari.open(links.walk));
+  if (links.recordedPin) option("查看停车时记录的坐标", () => Safari.open(links.recordedPin));
   if (canMarkPlace(s?.place)) option(state.active ? "标记当前停车地点" : "标记上次停车地点", () => parkingZones(state));
   option("已保存的停车地点", savedZones);
   if (state.active) {
@@ -529,6 +574,11 @@ async function menu(state) {
       save(current);
     });
   }
+  if (state.rentalMode) {
+    const own = readGarage().active;
+    if (own?.place) option("找自家车", () => Safari.open(mapURL(own)));
+  }
+  option(state.rentalMode ? "还车，切回自家车" : "切换到租车", () => switchVehicle(!state.rentalMode));
   option("预览小组件", () => widget(readState(), false).presentSmall());
   alert.addCancelAction("关闭");
   const choice = await alert.presentSheet();
