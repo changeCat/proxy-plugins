@@ -563,6 +563,25 @@ test("a typed start alone still gets a GPS fix", async () => {
   assert.equal(p.state().active.place.lat, 31);
 });
 
+test("Shortcuts receives the specific date rejection or uses the supplied parking minute", async () => {
+  const p = phone();
+  const pin = "maps://?ll=40,-75";
+  const last = { id: "previous", start: p.now - 86400000, end: p.now - 6 * 3600000 };
+  p.seed({ active: null, last });
+  const start = date => p.run(["start", pin, date]);
+  assert.match((await start("2026-11-30")).output, /2026-11-30.*包括时间/);
+  for (const [date, reason] of [
+    ["", /没有收到地图停车日期/], ["2026-02-30T15:00Z", /日期.*无效/],
+    [new Date(last.end).toISOString(), /早于或等于上次停车结束时间/],
+    [new Date(p.now + 60000).toISOString(), /晚于手机当前时间/]
+  ]) {
+    assert.match((await start(date)).output, reason);
+    assert.equal(p.state().active.start, p.now);
+  }
+  await start("2026-11-30T15:15+0800");
+  assert.equal(p.state().active.start, Date.UTC(2026, 10, 30, 7, 15));
+});
+
 test("importing a Maps date only changes the current timer when applying the car location", async () => {
   const p = phone();
   const pin = "maps://?ll=40,-75";

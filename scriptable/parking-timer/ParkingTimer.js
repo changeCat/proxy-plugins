@@ -255,17 +255,30 @@ async function locate(id) {
 }
 
 function parkedTime(value, lastEnd, now) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())) return null;
-  const time = Date.parse(value.trim());
-  return time > (lastEnd ?? 0) && time <= now ? time : null;
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return { issue: "没有收到地图停车日期，请把「格式化后的日期」变量放入第三项。" };
+  const fields = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(:\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i);
+  if (!fields) return { issue: "收到的停车日期为「" + raw.slice(0, 80) + "」。请在「格式化日期」选 ISO 8601 并打开「包括时间」。" };
+  const [, date, minute, seconds = ":00", zone = ""] = fields;
+  const time = Date.parse(date + "T" + minute + seconds + zone.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  const calendarDay = new Date(date + "T00:00:00Z");
+  if (!Number.isFinite(time) || !Number.isFinite(calendarDay.getTime()) ||
+      calendarDay.toISOString().slice(0, 10) !== date || Number(minute.slice(0, 2)) > 23) {
+    return { issue: "停车日期「" + raw + "」无效，请检查「格式化日期」的输出。" };
+  }
+  if (time > now) return { issue: "地图停入时间「" + raw + "」晚于手机当前时间「" + dateText(now) + "」，请检查日期和时区。" };
+  if (lastEnd != null && time <= lastEnd) {
+    return { issue: "地图停入时间「" + raw + "」早于或等于上次停车结束时间「" + dateText(lastEnd) + "」。" };
+  }
+  return { time };
 }
 
 async function start(auto, parkedLink, parkedAt) {
   const state = readState();
   if (state.active) {
     if (parkedAt == null || state.active.timeFromMaps) return summary(state);
-    const time = parkedTime(parkedAt, state.last?.end, Date.now());
-    if (time == null) return "已保留原时间。请检查地图停车日期是否包含时间、晚于上次停车结束且不在未来。\n" + summary(state);
+    const { time, issue } = parkedTime(parkedAt, state.last?.end, Date.now());
+    if (issue) return "已保留原时间。" + issue + "\n" + summary(state);
     const place = await sharedPin(parkedLink, "shortcut");
     const latest = readState();
     const active = latest.active;
@@ -284,6 +297,7 @@ async function start(auto, parkedLink, parkedAt) {
   const s = { id: UUID.string(), start: Date.now(), auto, note: "", place: null };
   state.active = s;
   save(state);
+  let dateIssue;
   if (parkedLink === undefined) {
     await locate(s.id);
   } else {
@@ -291,7 +305,8 @@ async function start(auto, parkedLink, parkedAt) {
     const latest = readState();
     if (latest.active?.id === s.id && !latest.active.place) {
       if (place) {
-        const time = parkedTime(parkedAt, latest.last?.end, s.start);
+        const { time, issue } = parkedTime(parkedAt, latest.last?.end, s.start);
+        if (parkedAt != null) dateIssue = issue;
         if (time != null) {
           latest.active.start = time;
           latest.active.timeFromMaps = true;
@@ -303,7 +318,7 @@ async function start(auto, parkedLink, parkedAt) {
       save(latest);
     }
   }
-  return summary(readState());
+  return (dateIssue ? "本次按开始记录的时间计时。" + dateIssue + "\n" : "") + summary(readState());
 }
 
 function stop(auto) {
@@ -701,7 +716,7 @@ async function importPin(input, coordinateSource, parkedAt) {
   }
   const zone = putZone(state, place, null, name || known?.name || "常用车位");
   if (apply && state.active?.id === active.id) {
-    const time = parkedTime(parkedAt, state.last?.end, Date.now());
+    const { time } = parkedTime(parkedAt, state.last?.end, Date.now());
     if (time != null) {
       state.active.start = time;
       state.active.timeFromMaps = true;
