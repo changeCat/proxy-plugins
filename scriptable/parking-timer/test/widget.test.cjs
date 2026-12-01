@@ -13,12 +13,17 @@ function phone() {
   let id = 0;
   options.run = async (param, choices, note = "", family = "small") => {
     let output, widget;
-    const labels = [], counters = [], rows = [], images = [];
+    const labels = [], counters = [], rows = [], images = [], imageViews = [];
     class Stack {
       addStack() { const s = new Stack(); rows.push(s); return s; }
       addText(s) { labels.push(s); return {}; }
       addDate(date) { return { applyTimerStyle() { counters.push(date.getTime()); } }; }
-      addImage(image) { images.push(image); return { applyFittingContentMode() {} }; }
+      addImage(image) {
+        const view = { applyFittingContentMode() {}, centerAlignImage() {} };
+        images.push(image);
+        imageViews.push(view);
+        return view;
+      }
       layoutVertically() {}
       setPadding() {} centerAlignContent() {} addSpacer() {}
       async presentSmall() {}
@@ -58,7 +63,7 @@ function phone() {
       URLScheme: { forRunningScript: () => "scriptable:///run?scriptName=ParkingTimer" },
       Script: { setWidget(w) { widget = w; }, setShortcutOutput(o) { output = o; }, complete() {} }
     });
-    return { output, widget, labels, counters, rows, images };
+    return { output, widget, labels, counters, rows, images, imageViews };
   };
   options.state = () => JSON.parse(db.get("local/parking-timer-v1.json"));
   options.seed = state => db.set("local/parking-timer-v1.json", JSON.stringify(state));
@@ -315,6 +320,19 @@ test("another car's CarPlay events and navigation leave the owner's garage and t
   await p.run("stop");
   assert.equal(p.state().last.id, own.id);
   assert.equal(p.state().last.start, own.start);
+});
+
+test("every family displays the selected car, with dedicated space in home screen widgets", async () => {
+  const p = phone();
+  const car = (await p.run()).images.at(-1);
+  await p.run("start");
+  for (const [family, minWidth] of Object.entries({ small: 125, medium: 180, large: 275, extraLarge: 400,
+    accessoryInline: 16, accessoryCircular: 50, accessoryRectangular: 90 })) {
+    const { images, imageViews, widget } = await p.run(null, null, "", family);
+    const index = images.indexOf(car);
+    assert.ok(index >= 0 && imageViews[index].imageSize.width >= minWidth, family);
+    assert.ok(new URL(widget.url).searchParams.has("daddr"), family);
+  }
 });
 
 test("vehicle art is bundled offline, custom art is local to its car and clearing restores its default", async () => {
