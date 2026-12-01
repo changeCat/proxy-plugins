@@ -14,11 +14,23 @@ function readGarage() {
   return JSON.parse(fm.readString(file));
 }
 
+// The first car stays in the original fields so upgrades keep its sessions and places.
+function ownedCars(garage) {
+  return [{ id: "primary", name: garage.name || "自家车", records: garage },
+    ...(garage.cars || []).map(car => ({ id: car.id, name: car.name, records: car }))];
+}
+
+function selectedCar(garage) {
+  return ownedCars(garage).find(car => car.id === (garage.ownedId || "primary"));
+}
+
 function readState() {
   const garage = readGarage();
   const rentalMode = garage.rentalMode === true;
-  const records = rentalMode ? garage.rental || { active: null, last: null } : garage;
-  const state = { active: records.active, last: records.last, zones: records.zones, rentalMode };
+  const own = selectedCar(garage);
+  const records = rentalMode ? garage.rental || { active: null, last: null } : own.records;
+  const vehicleName = rentalMode ? "临时用车" : (garage.cars?.length || garage.name ? own.name : "");
+  const state = { active: records.active, last: records.last, zones: records.zones, rentalMode, ownedId: own.id, vehicleName };
   for (const key of ["active", "last"]) {
     const s = state[key];
     if (s === null) continue;
@@ -32,26 +44,68 @@ function readState() {
 
 function save(state) {
   const garage = readGarage();
-  if ((garage.rentalMode === true) !== state.rentalMode) return;
+  const own = selectedCar(garage);
+  if ((garage.rentalMode === true) !== state.rentalMode || own.id !== state.ownedId) return;
   const records = { active: state.active, last: state.last, zones: state.zones };
   if (state.rentalMode) garage.rental = records;
-  else Object.assign(garage, records);
+  else Object.assign(own.records, records);
   fm.writeString(file, JSON.stringify(garage));
 }
 
-function switchVehicle(toRental) {
-  const garage = readGarage();
-  if ((garage.rentalMode === true) === toRental) return;
-  if (toRental) {
+function switchVehicle(garage, toRental, ownedId = garage.ownedId || "primary") {
+  const previous = selectedCar(garage);
+  if ((garage.rentalMode === true) === toRental && previous.id === ownedId) return;
+  if (!garage.rentalMode) {
     // Maps may keep the other car's marker after switching back.
-    if (garage.active) garage.active.useRecordedPlace = true;
+    if (previous.records.active) previous.records.active.useRecordedPlace = true;
   } else if (garage.rental?.active) {
     const s = garage.rental.active;
     garage.rental.last = { ...s, end: Math.max(s.start, Date.now()) };
     garage.rental.active = null;
   }
   garage.rentalMode = toRental;
+  garage.ownedId = ownedId;
   fm.writeString(file, JSON.stringify(garage));
+}
+
+async function chooseOwnedCar() {
+  let garage = readGarage();
+  const cars = ownedCars(garage);
+  const current = selectedCar(garage);
+  const menu = new Alert();
+  menu.title = "我的车辆";
+  for (const car of cars) menu.addAction(car.name + (!garage.rentalMode && car.id === current.id ? " · 当前" : ""));
+  menu.addAction("添加并切换车辆");
+  if (!garage.rentalMode) menu.addAction("修改当前车名");
+  menu.addCancelAction("返回");
+  const choice = await menu.presentSheet();
+  if (choice < 0) return;
+  if (choice < cars.length) return switchVehicle(readGarage(), false, cars[choice].id);
+  const add = choice === cars.length;
+  const form = new Alert();
+  form.title = add ? "添加自家车" : "修改车名";
+  form.addTextField("例如 白色轿车", add ? "" : current.name);
+  form.addAction(add ? "添加并切换" : "保存");
+  form.addCancelAction("取消");
+  if (await form.presentAlert() < 0) return;
+  const name = form.textFieldValue(0).trim().slice(0, 30);
+  garage = readGarage();
+  const vehicles = ownedCars(garage);
+  if (!name || name === "临时用车" || vehicles.some(car => (add || car.id !== current.id) && car.name === name)) {
+    const warning = new Alert();
+    warning.title = "请使用可区分的车辆名称";
+    warning.addAction("好");
+    await warning.presentAlert();
+    return;
+  }
+  if (add) {
+    const car = { id: UUID.string(), name, active: null, last: null };
+    garage.cars = [...(garage.cars || []), car];
+    switchVehicle(garage, false, car.id);
+  } else {
+    vehicles.find(car => car.id === current.id).records.name = name;
+    fm.writeString(file, JSON.stringify(garage));
+  }
 }
 
 function dateText(time) {
@@ -69,9 +123,9 @@ function duration(start, end) {
 
 function summary(state) {
   const s = state.active || state.last;
-  if (!s) return state.rentalMode ? "临时用车 · 暂无停车记录" : "暂无停车记录";
+  if (!s) return [state.vehicleName, "暂无停车记录"].filter(Boolean).join(" · ");
   const title = state.active ? "已停 " : "上次停车 ";
-  return [state.rentalMode ? "临时用车" : "", s.zone ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
+  return [state.vehicleName, s.zone ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
     s.end != null ? "结束 " + dateText(s.end) : "", s.note,
     s.place?.name || (s.place ? "已保存停车坐标" : s.locationIssue || "未取得停车位置"),
     Number.isFinite(s.place?.accuracy) ? "系统估计定位精度约 " + Math.ceil(s.place.accuracy) + " 米" : ""].filter(Boolean).join("\n");
@@ -283,7 +337,7 @@ function widget(state, error) {
     img.tintColor = accent;
     head.addSpacer(6);
   }
-  label(head, (state.rentalMode ? "临时用车 · " : "") + (active ? "停车中" : s ? "上次停车" : "停车计时"), 13, accent, true);
+  label(head, [state.vehicleName, active ? "停车中" : s ? "上次停车" : "停车计时"].filter(Boolean).join(" · "), 13, accent, true);
   w.addSpacer();
   if (s?.zone) {
     label(w, s.zone.type + "停车", 25, ink, true);
@@ -475,6 +529,7 @@ async function sharedPin(input, coordinateSource) {
 }
 
 async function importPin(input, coordinateSource) {
+  const target = readState();
   const place = await sharedPin(input, coordinateSource);
   const form = new Alert();
   if (!place) {
@@ -484,8 +539,9 @@ async function importPin(input, coordinateSource) {
     await form.presentAlert();
     return;
   }
-  const active = readState().active;
+  const active = target.active;
   form.title = "保存分享的车位";
+  if (target.vehicleName) form.message = target.vehicleName;
   form.addTextField("地点名称", "小区地库");
   form.addAction("标为免费");
   form.addAction("标为包月");
@@ -506,6 +562,13 @@ async function importPin(input, coordinateSource) {
     apply = selected === 0;
   }
   const state = readState();
+  if (state.ownedId !== target.ownedId || state.rentalMode !== target.rentalMode) {
+    const notice = new Alert();
+    notice.title = "当前车辆已切换，请重新导入车位";
+    notice.addAction("好");
+    await notice.presentAlert();
+    return;
+  }
   const zone = putZone(state, place, null, name, choice);
   if (apply && state.active?.id === active.id) {
     state.active.place = { ...place, name: zone.name };
@@ -524,7 +587,7 @@ async function menu(state) {
   const s = state.active || state.last;
   const actions = [];
   const alert = new Alert();
-  alert.title = state.rentalMode ? "停车计时 · 临时用车" : "停车计时 · 自家车";
+  alert.title = "停车计时 · " + (state.vehicleName || "自家车");
   alert.message = summary(state);
   function option(name, run) { alert.addAction(name); actions.push(run); }
   const links = parkingLinks(state);
@@ -574,11 +637,21 @@ async function menu(state) {
       save(current);
     });
   }
-  if (state.rentalMode) {
-    const own = readGarage().active;
-    if (own?.place) option("找自家车", () => Safari.open(mapURL(own)));
-  }
-  option(state.rentalMode ? "切回自家车" : "切换到临时用车", () => switchVehicle(!state.rentalMode));
+  const parked = ownedCars(readGarage()).filter(car =>
+    (state.rentalMode || car.id !== state.ownedId) && car.records.active?.place);
+  if (parked.length) option(state.rentalMode ? "找自家车" : "找其他自家车", async () => {
+    let index = 0;
+    if (parked.length > 1) {
+      const picker = new Alert();
+      picker.title = "要找哪辆车？";
+      for (const car of parked) picker.addAction(car.name);
+      picker.addCancelAction("返回");
+      index = await picker.presentSheet();
+    }
+    if (index >= 0) Safari.open(mapURL(parked[index].records.active));
+  });
+  option("我的车辆", chooseOwnedCar);
+  option(state.rentalMode ? "切回自家车" : "切换到临时用车", () => switchVehicle(readGarage(), !state.rentalMode));
   option("预览小组件", () => widget(readState(), false).presentSmall());
   alert.addCancelAction("关闭");
   const choice = await alert.presentSheet();

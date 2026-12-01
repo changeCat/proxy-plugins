@@ -215,7 +215,7 @@ test("a saved location has navigation but no calibration or overwrite actions", 
   const p = phone();
   await p.run("start");
   await p.run(null, ["查看停车落点"]);
-  assert.deepEqual(p.actions, ["查看停车落点", "步行找车", "查看停车时记录的坐标", "标记当前停车地点", "已保存的停车地点", "车位备注", "手动结束停车", "切换到临时用车", "预览小组件"]);
+  assert.deepEqual(p.actions, ["查看停车落点", "步行找车", "查看停车时记录的坐标", "标记当前停车地点", "已保存的停车地点", "车位备注", "手动结束停车", "我的车辆", "切换到临时用车", "预览小组件"]);
 });
 
 test("another car's CarPlay events and navigation leave the owner's garage and timer intact", async () => {
@@ -254,6 +254,42 @@ test("another car's CarPlay events and navigation leave the owner's garage and t
   await p.run("stop");
   assert.equal(p.state().last.id, own.id);
   assert.equal(p.state().last.start, own.start);
+});
+
+test("named household cars keep separate parking and navigation through CarPlay and temporary use", async () => {
+  const p = phone();
+  const legacy = { id: "legacy", start: p.now - 86400000, note: "B2", place: { lat: 40, lon: -75 } };
+  p.seed({ active: legacy, last: null, zones: [{ id: "home", name: "老车库" }] });
+  const manage = (...choices) => ["我的车辆", ...choices];
+  await p.run(null, manage("修改当前车名", "保存"), "白车");
+  await p.run(null, manage("添加并切换车辆", "添加并切换"), "蓝车");
+  assert.equal((await p.run("status")).output, "蓝车 · 暂无停车记录");
+  await p.run("stop");
+  p.gps = () => ({ latitude: 45, longitude: -80, horizontalAccuracy: 5 });
+  await p.run("start");
+  await p.run(null, ["标记当前停车地点", "标为免费"], "商场");
+  assert.deepEqual(p.state().active, { ...legacy, useRecordedPlace: true });
+  assert.equal(p.state().zones[0].name, "老车库");
+  assert.deepEqual(p.state().cars[0].zones.map(z => z.name), ["商场"]);
+  const blue = p.state().cars[0].active;
+  assert.ok((await p.run()).labels.includes("蓝车 · 停车中"));
+  await p.run(null, ["找其他自家车"]);
+  assert.equal(new URL(p.maps.at(-1)).searchParams.get("daddr"), "40,-75");
+  await p.run(null, ["切换到临时用车"]);
+  await p.run(null, ["找自家车", "蓝车"]);
+  assert.equal(new URL(p.maps.at(-1)).searchParams.get("daddr"), "45,-80");
+  await p.run(null, ["切回自家车"]);
+  assert.match((await p.run("status")).output, /^蓝车/);
+  await p.run(null, manage("白车"));
+  await p.run("stop");
+  assert.equal(p.state().last.start, legacy.start);
+  assert.equal(p.state().cars[0].active.start, blue.start);
+  await p.run(null, manage("添加并切换车辆", "添加并切换", "好"), "蓝车");
+  assert.equal(p.state().cars.length, 1);
+  assert.equal(p.state().ownedId, "primary");
+  await p.run(null, manage("添加并切换车辆", "添加并切换"), "绿车");
+  assert.equal(p.state().cars.length, 2);
+  assert.equal((await p.run("status")).output, "绿车 · 暂无停车记录");
 });
 
 test("active parking opens the Maps parked car from the menu and widget without a new GPS fix", async () => {
