@@ -55,10 +55,7 @@ function save(state) {
 function switchVehicle(garage, toRental, ownedId = garage.ownedId || "primary") {
   const previous = selectedCar(garage);
   if ((garage.rentalMode === true) === toRental && previous.id === ownedId) return;
-  if (!garage.rentalMode) {
-    // Maps may keep the other car's marker after switching back.
-    if (previous.records.active) previous.records.active.useRecordedPlace = true;
-  } else if (garage.rental?.active) {
+  if (garage.rentalMode && garage.rental?.active) {
     const s = garage.rental.active;
     garage.rental.last = { ...s, end: Math.max(s.start, Date.now()) };
     garage.rental.active = null;
@@ -142,8 +139,9 @@ function matchZone(zones, place) {
   let match = null;
   for (const zone of zones || []) {
     // Local tangent-plane distance is sufficient at parking-lot scale.
-    const north = (place.lat - zone.lat) * rad;
-    const east = ((place.lon - zone.lon + 540) % 360 - 180) * rad * Math.cos(place.lat * rad);
+    const point = gpsPoint(zone);
+    const north = (place.lat - point.lat) * rad;
+    const east = ((place.lon - point.lon + 540) % 360 - 180) * rad * Math.cos(place.lat * rad);
     const metres = Math.hypot(north, east) * 6371000;
     if (metres + place.accuracy > zoneRadius) continue;
     if (match) return null;
@@ -281,12 +279,19 @@ function samePoint(a, b) {
   return a && b && Math.abs(a.lat - b.lat) < 1e-8 && Math.abs(a.lon - b.lon) < 1e-8;
 }
 
+// Shortcut records, including those repaired by the previous version, store the URL coordinates verbatim.
+function gpsPoint(place) {
+  return place.coordinateSource === "shortcut" && (!place.region || place.region === "CN")
+    ? fromMapPoint(place) : place;
+}
+
 function mapURL(s, pin = false, travelMode = "w", pinLabel = "停车位置") {
-  if (!s?.place) return null;
-  const p = s.place;
-  if (p.pinURL) return p.pinURL;
+  const p = s?.place?.source === "shared-pin" || s?.place?.pinURL ? s.place : s?.zone || s?.place;
+  if (p?.pinURL && !Number.isFinite(p.lat)) return pin ? p.pinURL : null;
+  if (!Number.isFinite(p?.lat) || Math.abs(p.lat) > 90 || !Number.isFinite(p.lon) || Math.abs(p.lon) > 180) return null;
   // Offline/legacy records in the mainland coordinate range use the mainland default.
-  const coords = mainlandRange(p) && (!p.region || p.region === "CN") ? mainlandPoint(p) : p;
+  const coords = p.coordinateSource !== "shortcut" && mainlandRange(p) && (!p.region || p.region === "CN")
+    ? mainlandPoint(p) : p;
   const pair = coords.lat + "," + coords.lon;
   return pin ? "https://maps.apple.com/?ll=" + pair + "&q=" + encodeURIComponent(pinLabel) :
     "https://maps.apple.com/?daddr=" + pair + "&dirflg=" + travelMode;
@@ -294,18 +299,7 @@ function mapURL(s, pin = false, travelMode = "w", pinLabel = "停车位置") {
 
 function parkingLinks(state) {
   const session = state.active || state.last;
-  const recordedPin = mapURL(session, true);
-  if (state.active && !session.useRecordedPlace && !session.place?.pinURL && session.place?.source !== "shared-pin") {
-    const [major, minor] = Device.systemVersion().split(".").map(Number);
-    if (major > 18 || (major === 18 && minor >= 4)) {
-      return {
-        pin: "https://maps.apple.com/place?place-id=parked-car",
-        walk: "https://maps.apple.com/directions?destination=Parked%20Car&destination-place-id=parked-car&mode=walking",
-        recordedPin
-      };
-    }
-  }
-  return { pin: recordedPin, walk: session?.place?.pinURL ? null : mapURL(session) };
+  return { pin: mapURL(session, true), walk: mapURL(session) };
 }
 
 function widget(state, error) {
@@ -394,7 +388,7 @@ async function savedZones() {
   detail.addAction("修改名称或类型");
   detail.addDestructiveAction("取消地点标记");
   if (!zone.coordinateSource && mainlandRange(zone) && (!zone.region || zone.region === "CN")) {
-    detail.addAction("修复旧快捷指令落点");
+    detail.addAction("使用地图 URL 原坐标");
   }
   detail.addCancelAction("关闭");
   const action = await detail.presentSheet();
@@ -434,26 +428,25 @@ async function savedZones() {
 
 async function repairShortcutZone(zone) {
   const confirm = new Alert();
-  confirm.title = "修复「" + zone.name + "」的落点";
-  confirm.message = "仅用于旧版通过「获取停车位置 → 获取地图 URL」导入后出现偏移的大陆车库。请先对照苹果地图里的停车标记，吻合后再回来保存。";
-  confirm.addAction("预览修复落点");
-  confirm.addAction("保存修复");
+  confirm.title = "核对「" + zone.name + "」";
+  confirm.message = "这个旧地点没有记录来源。如果是从快捷指令导入，先预览原坐标，与苹果地图里的停车位置对照，吻合后再保存。";
+  confirm.addAction("预览原坐标");
+  confirm.addAction("保存原坐标");
   confirm.addCancelAction("返回");
   const choice = await confirm.presentAlert();
   if (choice < 0) return;
-  // The old importer applied fromMapPoint to the shortcut's location.
-  const original = mainlandPoint(zone);
+  const original = { ...zone, coordinateSource: "shortcut" };
   if (choice === 0) return Safari.open(mapURL({ place: original }, true, "w", zone.name));
   const state = readState();
   const current = state.zones?.find(z => z.id === zone.id);
   if (!current || current.coordinateSource || !samePoint(current, zone)) return;
-  Object.assign(current, original, { coordinateSource: "shortcut" });
+  current.coordinateSource = "shortcut";
   for (const session of [state.active, state.last]) {
     if (session?.zone?.id !== zone.id) continue;
-    Object.assign(session.zone, original, { coordinateSource: "shortcut" });
+    session.zone.coordinateSource = "shortcut";
     const place = session.place;
     if (place?.source === "shared-pin" && !place.coordinateSource && samePoint(place, zone)) {
-      Object.assign(place, original, { coordinateSource: "shortcut" });
+      place.coordinateSource = "shortcut";
     }
   }
   save(state);
@@ -479,7 +472,8 @@ async function parkingZones(state) {
 
 function putZone(state, place, previous, name, choice) {
   const entries = state.zones || [];
-  const existing = entries.find(z => z.id === previous?.id || samePoint(z, place));
+  const point = gpsPoint(place);
+  const existing = entries.find(z => z.id === previous?.id || samePoint(gpsPoint(z), point));
   const zone = {
     id: existing?.id || UUID.string(),
     lat: existing?.lat ?? place.lat, lon: existing?.lon ?? place.lon,
@@ -521,7 +515,10 @@ async function sharedPin(input, coordinateSource) {
     catch (_) { return null; }
   }
   if (params.has("saddr") || params.has("daddr")) return null;
-  const pair = (params.get("coordinate") || params.get("ll") || params.get("q") || "").match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+  const coordinates = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/;
+  // When q specifies coordinates, ll may only describe the map's viewport.
+  const value = params.get("coordinate") || (coordinates.test(params.get("q")) ? params.get("q") : params.get("ll"));
+  const pair = (value || "").match(coordinates);
   if (!pair || Math.abs(Number(pair[1])) > 90 || Math.abs(Number(pair[2])) > 180) return null;
   const point = { lat: Number(pair[1]), lon: Number(pair[2]) };
   const raw = coordinateSource === "shortcut" ? point : fromMapPoint(point);
@@ -593,7 +590,6 @@ async function menu(state) {
   const links = parkingLinks(state);
   if (links.pin) option("查看停车落点", () => Safari.open(links.pin));
   if (links.walk) option("步行找车", () => Safari.open(links.walk));
-  if (links.recordedPin) option("查看停车时记录的坐标", () => Safari.open(links.recordedPin));
   if (canMarkPlace(s?.place)) option(state.active ? "标记当前停车地点" : "标记上次停车地点", () => parkingZones(state));
   option("已保存的停车地点", savedZones);
   if (state.active) {
@@ -638,7 +634,7 @@ async function menu(state) {
     });
   }
   const parked = ownedCars(readGarage()).filter(car =>
-    (state.rentalMode || car.id !== state.ownedId) && car.records.active?.place);
+    (state.rentalMode || car.id !== state.ownedId) && mapURL(car.records.active, true));
   if (parked.length) option(state.rentalMode ? "找自家车" : "找其他自家车", async () => {
     let index = 0;
     if (parked.length > 1) {
@@ -648,7 +644,10 @@ async function menu(state) {
       picker.addCancelAction("返回");
       index = await picker.presentSheet();
     }
-    if (index >= 0) Safari.open(mapURL(parked[index].records.active));
+    if (index >= 0) {
+      const session = parked[index].records.active;
+      Safari.open(mapURL(session) || mapURL(session, true));
+    }
   });
   option("我的车辆", chooseOwnedCar);
   option(state.rentalMode ? "切回自家车" : "切换到临时用车", () => switchVehicle(readGarage(), !state.rentalMode));
