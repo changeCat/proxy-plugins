@@ -3,6 +3,7 @@
 
 const shop = "https://shop.10086.cn/i/";
 const plans = shop + "?f=packremainqry";
+const ssoCheck = "https://login.10086.cn/SSOCheck.action?channelID=12003&backUrl=" + encodeURIComponent(shop);
 
 function shortDate(iso) {
   if (!iso) return "";
@@ -178,21 +179,24 @@ async function openPage(view, url) {
   await view.loadRequest(request);
 }
 
-function readLoaded(view, kind, waitMs) {
-  return view.evaluateJavaScript(`(() => {
-      const read = (${readShop.toString()});
-      const end = Date.now() + ${waitMs};
-      (function poll() {
-        try {
-          const result = read(${JSON.stringify(kind)});
-          if (result || Date.now() >= end) completion(result || {});
-          else setTimeout(poll, 180);
-        } catch (_) { completion({}); }
-      })();
-    })()`, true);
+async function readLoaded(view, kind, waitMs) {
+  const end = Date.now() + waitMs;
+  const read = `(${readShop.toString()})(${JSON.stringify(kind)})`;
+  let loginSince;
+  while (true) {
+    let result;
+    try { result = await view.evaluateJavaScript(read); }
+    catch (_) { /* A redirect can replace the document while it is being read. */ }
+    if (result?.login) loginSince ??= Date.now();
+    else loginSince = null;
+    if (result && (!result.login || Date.now() - loginSince >= 720)) return result;
+    const left = end - Date.now();
+    if (left <= 0) return result || {};
+    await new Promise(resolve => Timer.schedule(Math.min(left, 180), false, resolve));
+  }
 }
 
-async function readPage(view, kind, deadline) {
+async function readPage(view, kind, deadline, url = kind === "balance" ? shop : plans) {
   let timer;
   try {
     const left = deadline - Date.now();
@@ -201,7 +205,7 @@ async function readPage(view, kind, deadline) {
       timer = Timer.schedule(left, false, () => resolve({ unavailable: true }));
     });
     const load = async () => {
-      await openPage(view, kind === "balance" ? shop : plans);
+      await openPage(view, url);
       const remaining = deadline - Date.now();
       if (remaining <= 0) return { unavailable: true };
       return readLoaded(view, kind, Math.min(remaining, 4500));
@@ -211,11 +215,19 @@ async function readPage(view, kind, deadline) {
   finally { timer?.invalidate(); }
 }
 
-async function query(showLogin) {
-  const view = new WebView();
+async function query(showLogin, existingView) {
+  let view = existingView || new WebView();
   let packages;
   if (showLogin) {
-    await openPage(view, plans);
+    if (!existingView) {
+      const page = await readPage(view, "plans", Date.now() + 12000);
+      if (page.unavailable) return page;
+      if (page.login) {
+        const accountPage = await readPage(view, "balance", Date.now() + 12000, ssoCheck);
+        if (accountPage.unavailable) return accountPage;
+        if (accountPage.balanceFen) await openPage(view, plans);
+      }
+    }
     await view.present(false);
     try {
       const current = await readLoaded(view, "plans", 0);
@@ -223,19 +235,29 @@ async function query(showLogin) {
     } catch (_) { /* The login flow may have ended on another page. */ }
   }
   let balance;
+  let recovered = false;
+  const deadline = Date.now() + (config.runsInWidget ? 4500 : 24000);
   if (config.runsInWidget) {
     // A WebView navigation can outlive Request.timeoutInterval. Cap both pages together.
-    const deadline = Date.now() + 4500;
     balance = await readPage(view, "balance", deadline - 2400);
-    packages = await readPage(balance.unavailable ? new WebView() : view, "plans", deadline);
+    if (balance.unavailable) view = new WebView();
+    if (!balance.login) packages = await readPage(view, "plans", deadline);
   } else {
     packages = packages || await readPage(view, "plans", Date.now() + 12000);
     if (!packages.login) balance = await readPage(view, "balance", Date.now() + 12000);
   }
-  if (packages.login && !balance?.balanceFen) return { login: true };
-  if (balance.login && !packages.remainingKB && !packages.voice) return { login: true };
-  return { remainingKB: packages.remainingKB, voice: packages.voice, balanceFen: balance.balanceFen,
-    unavailable: packages.unavailable || balance.unavailable };
+  if ((packages?.login || balance?.login) && !balance?.balanceFen && !packages?.remainingKB && !packages?.voice) {
+    if (showLogin) return { login: true };
+    // The shop and the carrier's single sign-on service have separate sessions.
+    balance = await readPage(view, "balance", deadline, ssoCheck);
+    if (balance.login) return { login: true, view };
+    if (balance.unavailable) return balance;
+    packages = await readPage(view, "plans", deadline);
+    if (packages.login && !balance.balanceFen) return { login: true, view };
+    recovered = true;
+  }
+  return { recovered, remainingKB: packages?.remainingKB, voice: packages?.voice, balanceFen: balance?.balanceFen,
+    unavailable: packages?.unavailable || balance?.unavailable };
 }
 
 const fields = ["balanceFen", "remainingKB", "voice"];
@@ -282,17 +304,17 @@ async function loadUsage(action) {
   let interactive = action === "login";
   let fresh;
   // Keep old readings for a failed login, but never merge them into a later number's results.
-  async function loginAndQuery() {
+  async function loginAndQuery(view) {
     const previous = readCache();
     previous.session = (previous.session || 0) + 1;
     previous.pendingLogin = true;
     previous.complete = false;
     files.writeString(cachePath, JSON.stringify(previous));
-    return query(true);
+    return query(true, view);
   }
   try {
     fresh = interactive ? await loginAndQuery() : await query(false);
-    if (tap && fresh.login && !interactive) { interactive = true; fresh = await loginAndQuery(); }
+    if (tap && fresh.login && !interactive) { interactive = true; fresh = await loginAndQuery(fresh.view); }
   } catch (_) { return { data: cached, status: "移动网厅暂不可用" }; }
   if (fresh.login) return { data: cached, status: config.runsInApp ? "请在移动网厅登录" : "后台会话不可用 · 点此刷新" };
   const missing = fields.filter(k => !validMetric(k, fresh[k]));
@@ -303,7 +325,7 @@ async function loadUsage(action) {
     return { data: latest, status: missingStatus(latest.missing || fields.filter(key => !latest[key])) };
   }
   // A login window can switch numbers. Start its successful result in a fresh cache.
-  const data = interactive || latest.pendingLogin ? { session: latest.session } : latest;
+  const data = interactive || fresh.recovered || latest.pendingLogin ? { session: latest.session } : latest;
   const updatedAt = new Date().toISOString();
   for (const key of fields) if (validMetric(key, fresh[key])) data[key] = { ...fresh[key], updatedAt };
   data.complete = missing.length === 0;

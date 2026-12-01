@@ -80,17 +80,22 @@ function phone() {
     class WebView {
       async loadURL(url) {
         assert.ok(["https://e.189.cn/index.do", "https://e.dlife.cn/portal/web/index.html"].includes(url));
-        this.portal = (url === "https://e.189.cn/index.do" && options.afterLogin) || options.portal;
+        options.visited?.push(url);
+        this.portal = (url === "https://e.189.cn/index.do" && options.atEntry) || options.portal;
         this.url = this.portal?.url || url;
       }
-      async present() { assert.ok(options.action || options.tap); options.presented?.push(this.url); }
+      async present() {
+        assert.ok(options.action || options.tap);
+        options.presented?.push(this.url);
+        if (options.afterLogin) { this.portal = options.afterLogin; this.url = this.portal.url; }
+      }
       async loadRequest(req) {
         assert.equal(req.method, "POST");
         this.raw = options.browser(req.url);
       }
       async evaluateJavaScript(js, callback) {
         if (js === "location.origin") return new URL(this.url).origin;
-        if (!callback) return this.raw;
+        if (!callback && !js.includes("function readPortalPage")) return this.raw;
         const { balance, rows = [], ready = true } = this.portal;
         let now = 0;
         const document = {
@@ -104,6 +109,7 @@ function phone() {
               : field === ".bill-title" ? { textContent: title } : null
           })) : []
         };
+        if (!callback) return vm.runInNewContext(js, { location: new URL(this.url), document });
         return new Promise(resolve => vm.runInNewContext(js.replace("url => import(url)", "loadPortalModule"), {
           loadPortalModule: this.portal.loadModule, clearTimeout,
           location: new URL(this.url), document, completion: resolve, Date: class extends Date { static now() { return now; } },
@@ -123,7 +129,8 @@ function phone() {
       async presentAlert() { return this.actions.indexOf(this.title === "自动刷新间隔" ? "保存" : options.action); }
     }
     await vm.runInNewContext("(async () => {" + widget + "})()", {
-      Request, ListWidget, WebView, Alert, args: options.args || {}, config: { runsInApp: !!options.action || options.tap, runsInWidget: options.widget },
+      Request, ListWidget, WebView, Alert, Timer: { schedule(ms, repeat, fn) { fn(); } },
+      args: options.args || {}, config: { runsInApp: !!options.action || options.tap, runsInWidget: options.widget },
       URLScheme: { forRunningScript: () => "scriptable:///run/ChinaTelecom" },
       Keychain: { contains: k => keychain.has(k), get: k => keychain.get(k), set: (k, v) => keychain.set(k, v),
         remove: k => keychain.delete(k) },
@@ -381,6 +388,53 @@ test("tap retries in the app and opens the login page once only for an explicit 
   assert.equal(presented.length, 1);
 });
 
+test("reopening the login menu presents the signed-in account page before visiting the login entry", async () => {
+  const p = phone();
+  const home = "https://e.dlife.cn/portal/web/index.html";
+  const portal = { url: home + "#/", balance: "7.20", rows: [["3", "已使用1GB / 2GB"]] };
+  const options = { action: "登录中国电信", portal };
+  await p.render(false, pairing, null, null, options);
+  const visited = [], presented = [];
+  const labels = await p.render(false, pairing, null, null, { ...options, visited, presented,
+    portal: { ...portal, balance: "6.50" }, atEntry: { url: home + "#/login" } });
+  assert.deepEqual(visited, [home]);
+  assert.deepEqual(presented, [portal.url]);
+  assert.ok(labels.includes("6.50元"));
+});
+
+test("manual login tries the official entry when the saved portal asks for login", async () => {
+  const home = "https://e.dlife.cn/portal/web/index.html";
+  const signedIn = { url: home + "#/", balance: "8.00", rows: [["3", "已使用1GB / 2GB"]] };
+  const login = { url: home + "#/login" };
+  for (const atEntry of [signedIn, login]) {
+    const p = phone();
+    p.keychain.set("china-telecom.web-session.default", "portal");
+    const visited = [], presented = [];
+    const labels = await p.render(false, pairing, null, null, { action: "登录中国电信", visited, presented,
+      portal: login, atEntry, afterLogin: atEntry === login ? signedIn : null });
+    assert.deepEqual(visited, [home, "https://e.189.cn/index.do"]);
+    assert.deepEqual(presented, [atEntry.url]);
+    assert.ok(labels.includes("8.00元"));
+  }
+});
+
+test("background and tap recover at the carrier entry before asking for login", async () => {
+  for (const widget of [true, false]) {
+    const p = phone();
+    p.keychain.set("china-telecom.web-session.default", "portal");
+    const visited = [], presented = [];
+    const labels = await p.render(false, pairing, null, null, { widget, tap: !widget, visited, presented,
+      args: { queryParameters: { action: "refresh" } },
+      portal: { url: "https://e.dlife.cn/portal/web/index.html#/login" },
+      atEntry: { url: "https://e.dlife.cn/portal/web/index.html#/", balance: "4.80",
+        rows: [["3", "已使用1GB / 2GB"], ["1", "已使用2分钟 / 10分钟"]] }
+    });
+    assert.deepEqual(visited, ["https://e.dlife.cn/portal/web/index.html", "https://e.189.cn/index.do"]);
+    assert.deepEqual(presented, []);
+    assert.ok(labels.includes("4.80元") && quota(labels, "流量") === "1GB/2GB");
+  }
+});
+
 test("missing portal rows query first-party detail once and preserve readings on carrier error", async () => {
   const p = phone();
   const entry = "https://static.e.189.cn/portal/web/assets/index-example.js";
@@ -438,7 +492,8 @@ test("login in Scriptable → verified session → widget queries without Loon, 
     return websiteReply(url);
   } });
   assert.match(live.at(-1), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
-  const expired = await p.render(...args, { web: () => ({ status: 200, body: '{"result":-10001}' }) });
+  const expired = await p.render(...args, { web: () => ({ status: 200, body: '{"result":-10001}' }),
+    browser: () => '{"result":-10001}' });
   assert.deepEqual(expired.slice(0, -1), live);
   assert.equal(expired.at(-1), "后台会话不可用 · 点此刷新");
   assert.ok([...p.files.values()].every(raw => !raw.includes("fixture") && !raw.includes("realTimeFee")));

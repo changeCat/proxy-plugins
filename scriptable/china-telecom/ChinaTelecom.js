@@ -442,21 +442,24 @@ async function portalPackageDetail(loadModule) {
   catch (_) { return { status: "unknown_format", note: "官网未返回可合计的流量", voice }; }
 }
 
+async function waitForPortalPage(view) {
+  let page;
+  // An SSO redirect replaces the document and drops timers installed inside it.
+  const read = `${flowKind.toString()}; (${readPortalPage.toString()})()`;
+  const until = Date.now() + 4500;
+  for (let attempt = 0; attempt < 24; attempt++) {
+    try { page = await view.evaluateJavaScript(read); }
+    catch (_) { page = null; }
+    if (page?.balance != null && (page.packages?.length || page.restricted || page.unknownScope)) break;
+    if (Date.now() >= until || attempt === 23) break;
+    await new Promise(resolve => Timer.schedule(200, false, resolve));
+  }
+  return page;
+}
+
 async function portalUsage(view) {
   const missing = note => ({ value: null, updatedAt: null, status: "unknown_format", note });
-  let page;
-  try {
-    page = await view.evaluateJavaScript(`
-      ${flowKind.toString()}
-      const read = (${readPortalPage.toString()});
-      const until = Date.now() + 4500;
-      (function poll() {
-        const p = read();
-        if ((p.balance != null && (p.packages?.length || p.restricted || p.unknownScope)) || Date.now() >= until) completion(p);
-        else setTimeout(poll, 200);
-      })();
-    `, true);
-  } catch (_) { page = {}; }
+  const page = await waitForPortalPage(view);
   const absent = page?.ready ? "官网未显示" : "账户页未就绪";
   const data = { appId: "china_telecom", accountId: account,
     balanceFen: missing(absent), remainingKB: missing(absent) };
@@ -523,13 +526,40 @@ async function portalUsage(view) {
   return data;
 }
 
-async function loginWebsite() {
+async function loginWebsite(interactive, webSession) {
   const view = new WebView();
   try {
-    await view.loadURL(webOrigin + "/index.do");
-    await view.present(false);
+    let openEntry = true;
+    if (interactive && webSession === "portal") {
+      await view.loadURL(portalHome);
+      const page = await waitForPortalPage(view);
+      openEntry = !(page?.ready || page?.balance != null);
+    }
+    if (openEntry) {
+      await view.loadURL(webOrigin + "/index.do");
+      if (interactive && webSession === "portal" && await view.evaluateJavaScript("location.origin") === portalOrigin) {
+        await waitForPortalPage(view);
+      }
+    }
+    if (interactive) await view.present(false);
   } catch (_) { return { status: "电信登录页未能打开" }; }
 
+  let result = await readWebsiteSession(view);
+  if (!interactive && account === "default" && config.runsInApp && args.queryParameters?.action === "refresh" &&
+      result.data && requiresWebsiteLogin(result.data)) {
+    // Legacy queries navigate the WebView to a JSON response.
+    if (await view.evaluateJavaScript("location.origin") !== portalOrigin) await view.loadURL(webOrigin + "/index.do");
+    await view.present(false);
+    result = await readWebsiteSession(view);
+  }
+  return result;
+}
+
+function requiresWebsiteLogin(data) {
+  return data.balanceFen.status === "login_required" && data.remainingKB.status === "login_required";
+}
+
+async function readWebsiteSession(view) {
   const currentOrigin = await view.evaluateJavaScript("location.origin");
   if (currentOrigin === portalOrigin) {
     const data = await portalUsage(view);
@@ -539,7 +569,7 @@ async function loginWebsite() {
   // Read the session the user actually saw before considering the native HTTP client's cookie jar.
   const observed = await websiteUsage(null, view);
   if (observed.balanceFen.status !== "ok" && observed.remainingKB.status !== "ok") {
-    return { status: websiteStatus(observed) };
+    return { data: observed, status: websiteStatus(observed) };
   }
   // A reusable first-party session also works in widget processes with a separate WebView store.
   const probe = await webMetric("remainingKB", null, null);
@@ -626,8 +656,17 @@ async function loadUsage(action) {
     }
     let fresh;
     try {
-      if (action === "login") {
-        const result = await loginWebsite();
+      if (action !== "login") {
+        if (webSession === "portal") {
+          const view = new WebView();
+          await view.loadURL(portalHome);
+          fresh = await portalUsage(view);
+        } else {
+          fresh = await websiteUsage(webSession, webSession === "browser" ? new WebView() : null);
+        }
+      }
+      if (action === "login" || requiresWebsiteLogin(fresh)) {
+        const result = await loginWebsite(action === "login", webSession);
         if (!result.session) {
           if (result.data) {
             if (!data) data = result.data;
@@ -637,18 +676,10 @@ async function loadUsage(action) {
         }
         Keychain.set(webKey, result.session);
         fresh = result.data;
-        data = null; // An explicit login may have selected another number.
-      } else if (webSession === "portal") {
-        const view = new WebView();
-        await view.loadURL(portalHome);
-        fresh = await portalUsage(view);
-      } else {
-        fresh = await websiteUsage(webSession, webSession === "browser" ? new WebView() : null);
+        data = null; // The account returned by the login entry may have changed.
       }
     } catch (_) { return { data, status: "网页查询暂不可用" }; }
-    const result = saveResult(files, cache, data, fresh, websiteStatus(fresh));
-    result.needsLogin = fresh.balanceFen.status === "login_required" && fresh.remainingKB.status === "login_required";
-    return result;
+    return saveResult(files, cache, data, fresh, websiteStatus(fresh));
   }
   let pairing;
   try {
@@ -705,9 +736,6 @@ async function main() {
     }
     if (!action) return;
     result = await loadUsage(action);
-    if (result.needsLogin && config.runsInApp && args.queryParameters?.action === "refresh" && account === "default") {
-      result = await loadUsage("login");
-    }
   }
   const widget = draw(result.data, result.status, result.nextRefresh);
   Script.setWidget(widget);

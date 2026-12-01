@@ -5,7 +5,7 @@
 ## 安装和首次登录
 
 1. 将脚本的 Raw 链接分享给用于导入 Scriptable 的快捷指令，脚本名用 **ChinaMobile**。如果原快捷指令写死了电信的文件名或源码校验，请复制一份并改成适用于 `ChinaMobile.js`。也可以在 Scriptable 点 **＋** 新建脚本，粘贴 Raw 全文并命名。[脚本 Raw](https://raw.githubusercontent.com/changeCat/proxy-plugins/main/scriptable/china-mobile/ChinaMobile.js)
-2. 在 Scriptable 里运行 **ChinaMobile → 登录中国移动**。在网厅页面点登录，按官网提示完成验证。确认套餐余量页已显示自己的套餐明细后，点 **完成** 返回 Scriptable，查看首次查询预览。[官网套餐余量查询](https://shop.10086.cn/i/?f=packremainqry)
+2. 在 Scriptable 里运行 **ChinaMobile → 登录中国移动**。脚本先打开套餐余量页。若网厅要求登录，会先尝试通过移动官网恢复已记住的会话。恢复成功后显示套餐页，仍需登录时按官网提示完成验证。确认号码和套餐明细后，点 **完成** 返回 Scriptable 查看读数。[官网套餐余量查询](https://shop.10086.cn/i/?f=packremainqry)
 3. 在主屏幕添加小号 Scriptable 小组件，长按组件选 **编辑小组件**，Script 选 **ChinaMobile**，Parameter 留空。移动版使用网厅当前登录的一个号码。
 4. 点桌面组件会打开 Scriptable 并立即查询。默认刷新间隔为 **60 分钟**，可在脚本菜单的 **设置刷新间隔** 输入正整数分钟。后台刷新由 iOS 调度，实际时间可能更晚。[Scriptable 刷新说明](https://docs.scriptable.app/listwidget/)
 
@@ -20,6 +20,8 @@
 参考了开源移动组件的卡片样式和指标。此版按网厅页面的可见读数查询，登录验证在官网页面内完成。脚本仅在本机缓存查询读数和时间，无需配置 Cookie、Loon 或 BoxJS。移动标识已内嵌。[anker1209 移动组件](https://github.com/anker1209/Scriptable/blob/main/scripts/ChinaMobile_2024.js) · [移动标识来源](https://github.com/anker1209/icon/blob/main/zgyd-big.png)
 
 ## 真机核对
+
+默认的 60 分钟控制桌面刷新频率。网厅提示未登录时，组件会先在同一网页会话中访问移动官方单点登录入口一次。若官网接受之前勾选的长期登录状态，组件会直接更新读数。若桌面仍提示“后台会话不可用”，点组件可在前台重试。判断是否恢复成功，可以看查询时间和余额是否更新。
 
 首次使用时，将小组件预览与同一号码网厅首页的可用余额、套餐余量页的通用包和语音包逐项核对。若桌面提示“后台会话不可用”，点组件在前台重新查询；官网要求登录时会打开一次登录页。若始终显示某项“未更新”，请先查看网厅是否列出了该项的名称、总量和剩余量。不同省份、套餐及 iOS 后台会话的实际表现仍需使用本人号码验证。
 

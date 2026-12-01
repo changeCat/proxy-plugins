@@ -6,6 +6,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../ChinaMobile.js"), "utf8");
 const shop = "https://shop.10086.cn/i/";
 const plans = shop + "?f=packremainqry";
+const sso = "https://login.10086.cn/SSOCheck.action?channelID=12003&backUrl=" + encodeURIComponent(shop);
 
 function meal(name, resources) {
   const rows = [{ textContent: name, querySelector: () => null }];
@@ -48,30 +49,32 @@ function phone() {
         requested.push(req.url);
         state.requests.push(req.url);
         this.url = req.url;
+        this.loadedAt = state.now;
+        if (req.url === sso) {
+          if (state.remembered) state.loggedIn = true;
+          this.url = shop;
+        }
         if (state.offline) throw Error("offline");
         if (state.hang === req.url || state.hang === "both") return new Promise(() => {});
       }
       async present() {
         state.presentations++;
-        state.onPresent?.();
+        state.onPresent?.(this.url);
       }
       async evaluateJavaScript(code, useCallback) {
-        assert.equal(useCallback, true);
-        let elapsed = 0;
+        assert.ok(!useCallback);
+        const elapsed = state.now - this.loadedAt;
         const url = this.url;
         const doc = {
           querySelector(s) {
-            if (s === "#unlogin" && !state.loggedIn) return node("");
+            if (s === "#unlogin" && (!state.loggedIn || elapsed < state.loginPlaceholderMs)) return node("");
             if (url === plans && s === "#remain-block") return node("");
             if (url === shop && s === "#stc_balance" && state.balance != null) return node(state.balance);
             return null;
           },
-          querySelectorAll(s) { return s === "#mealInfo table.ued-table" ? state.tables : []; }
+          querySelectorAll(s) { return url === plans && s === "#mealInfo table.ued-table" ? state.tables : []; }
         };
-        return new Promise(resolve => vm.runInNewContext(code, {
-          location: new URL(url), document: doc, completion: resolve,
-          Date: { now: () => state.now + elapsed }, setTimeout(fn, ms) { elapsed += ms; fn(); }
-        }));
+        return vm.runInNewContext(code, { location: new URL(url), document: doc });
       }
     }
     class Widget {
@@ -94,6 +97,7 @@ function phone() {
       Request: class { constructor(url) { this.url = url; } }, Date: Clock,
       Timer: { schedule(ms, repeats, callback) {
         assert.equal(repeats, false);
+        if (ms <= 180) { state.now += ms; callback(); return; }
         const id = setTimeout(() => { state.now += ms; callback(); }, state.hang ? 10 : ms);
         return { invalidate() { clearTimeout(id); } };
       } },
@@ -109,7 +113,7 @@ function phone() {
       Data: { fromBase64String: s => Buffer.from(s,"base64") }, Image: { fromData: d => d },
       SFSymbol: { named: name => ({ image: name }) }, URLScheme: { forRunningScript: () => "scriptable:///run?scriptName=ChinaMobile" }
     });
-    assert.ok(requested.every(u => u === plans || u === shop));
+    assert.ok(requested.every(u => u === plans || u === shop || u === sso));
     return { labels, widget, requested };
   };
   return state;
@@ -122,7 +126,7 @@ test("official login, unit conversion, multiple packages, eligible calls and acc
   p.tables.push(meal("语音权益", [["音乐", "60分钟", "20分钟"]]));
   const { labels, widget, requested } = await p.render({ app: true, choices: [1] });
   assert.equal(p.presentations, 1);
-  assert.deepEqual(requested, [plans, shop]);
+  assert.deepEqual(requested, [plans, sso, plans, shop]);
   assert.deepEqual(labels.slice(0, 6), ["118.90元", "流量", "40GB/120.5GB", "通话", "2分钟/100分钟", "时间"]);
   assert.equal(widget.url, "scriptable:///run?scriptName=ChinaMobile&action=refresh");
   assert.equal(widget.refreshAfterDate.getTime(), p.now + 3600000);
@@ -175,6 +179,45 @@ test("login expiry preserves cache, tap prompts once, new login starts with its 
   p.onPresent = () => { p.loggedIn = true; p.tables = []; p.balance = "9"; };
   const switched = await p.render({ app: true, choices: [1] });
   assert.deepEqual(switched.labels.slice(0, 5), ["9.00元", "流量", "0MB/0MB", "通话", "0分钟/0分钟"]);
+});
+
+test("reopening the login menu shows signed-in plans and attempts SSO only if the shop asks", async () => {
+  const p = phone();
+  await p.render({ app: true, choices: [1] });
+  for (const expired of [false, true]) {
+    p.now += 3600001;
+    p.loggedIn = !expired;
+    p.remembered = true;
+    const shown = [];
+    p.onPresent = url => shown.push([url, p.loggedIn]);
+    const result = await p.render({ app: true, choices: [1] });
+    assert.deepEqual(shown, [[plans, true]]);
+    assert.deepEqual(result.requested, expired ? [plans, sso, plans, shop] : [plans, shop]);
+    assert.ok(result.labels.includes("118.90元"));
+  }
+});
+
+test("after an hour a remembered SSO login restores the shop in the widget without a prompt", async () => {
+  const p = phone();
+  await p.render({ app: true, choices: [1] });
+  p.now += 3600001;
+  p.loggedIn = false;
+  p.remembered = true;
+  p.balance = "8.07";
+  const result = await p.render();
+  assert.deepEqual(result.requested, [shop, sso, plans]);
+  assert.ok(result.labels.includes("8.07元"));
+  assert.ok(result.labels.includes("40GB/120.5GB"));
+  assert.equal(p.presentations, 1);
+});
+
+test("a transient logged-out placeholder during a tap does not start login", async () => {
+  const p = phone();
+  p.loginPlaceholderMs = 360;
+  const result = await p.render({ app: true, tap: true });
+  assert.deepEqual(result.requested, [plans, shop]);
+  assert.ok(result.labels.includes("118.90元"));
+  assert.equal(p.presentations, 0);
 });
 
 test("custom interval drives the next refresh and cancelled settings do not query", async () => {
