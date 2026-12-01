@@ -36,6 +36,23 @@ function decode(raw) {
   return data;
 }
 
+const webSteps = [];
+const webReportKey = "china-telecom.last-web-query." + account + ".";
+function saveWebReport() {
+  if (!webSteps.length) return;
+  const context = config.runsInWidget ? "后台" : "前台";
+  try {
+    Keychain.set(webReportKey + context, context + " " + shortDate(new Date().toISOString()) + "\n" + webSteps.join(" → "));
+  } catch (_) { /* Diagnostics must not interrupt the query. */ }
+}
+
+function lastWebReports() {
+  try {
+    return ["后台", "前台"].map(context => webReportKey + context)
+      .filter(key => Keychain.contains(key)).map(key => Keychain.get(key)).join("\n");
+  } catch (_) { return ""; }
+}
+
 function shortDate(iso) {
   if (!iso) return "";
   const formatter = new DateFormatter();
@@ -554,16 +571,25 @@ async function loginWebsite(interactive, webSession, view = new WebView()) {
   let result = await readWebsiteSession(view);
   if (!interactive && account === "default" && config.runsInApp && args.queryParameters?.action === "refresh" &&
       result.data && requiresWebsiteLogin(result.data)) {
+    webSteps.push("官网恢复后仍要求验证，打开登录页");
     // Legacy queries navigate the WebView to a JSON response.
     if (await view.evaluateJavaScript("location.origin") !== portalOrigin) await view.loadURL(webOrigin + "/index.do");
     await view.present(false);
     result = await readWebsiteSession(view);
+    result.interactive = true;
   }
   return result;
 }
 
 function requiresWebsiteLogin(data) {
   return data.balanceFen.status === "login_required" && data.remainingKB.status === "login_required";
+}
+
+function recordWebResult(page, data) {
+  const states = { ok: "成功", login_required: "要求验证", upstream_error: "请求失败", unknown_format: "无可识别读数" };
+  const balance = states[data.balanceFen.status] || "无数据";
+  const flow = states[data.remainingKB.status] || "无数据";
+  webSteps.push(page + (balance === flow ? balance : "（余额" + balance + "、流量" + flow + "）"));
 }
 
 async function readWebsiteSession(view) {
@@ -596,6 +622,7 @@ async function configure(existing, website) {
   const alert = new Alert();
   alert.title = "中国电信 · " + account;
   alert.message = account === "default" ? "首次使用可登录电信网页，完成后关闭网页查看余量。" : "使用此账号的 Loon 配对码";
+  if (website) alert.message = lastWebReports() || alert.message;
   const choices = [];
   if (existing || website) choices.push(["立即查询", "query"]);
   if (account === "default") choices.push(["登录中国电信", "login"]);
@@ -674,9 +701,12 @@ async function loadUsage(action) {
           fresh = await websiteUsage(webSession, view);
         }
       }
+      if (fresh) recordWebResult(webSession === "portal" ? "账户页" : "余量查询", fresh);
       const states = fresh && [fresh.balanceFen.status, fresh.remainingKB.status];
       if (action === "login" || (states.includes("login_required") && !states.includes("ok"))) {
         const result = await loginWebsite(action === "login", webSession, view);
+        if (result.data) recordWebResult(result.interactive || action === "login" ? "关闭登录页后" : "官网恢复后", result.data);
+        else webSteps.push("官网入口未打开");
         if (!result.session) {
           if (result.data) {
             if (!data) data = result.data;
@@ -688,7 +718,7 @@ async function loadUsage(action) {
         fresh = result.data;
         data = null; // The account returned by the login entry may have changed.
       }
-    } catch (_) { return { data, status: "网页查询暂不可用" }; }
+    } catch (_) { webSteps.push("网页查询失败"); return { data, status: "网页查询暂不可用" }; }
     return saveResult(files, cache, data, fresh, websiteStatus(fresh));
   }
   let pairing;
@@ -747,6 +777,7 @@ async function main() {
     if (!action) return;
     result = await loadUsage(action);
   }
+  saveWebReport();
   const widget = draw(result.data, result.status, result.nextRefresh);
   Script.setWidget(widget);
   if (config.runsInApp) await widget.presentSmall();

@@ -437,13 +437,6 @@ function widget(state, error) {
   head.addSpacer();
   w.addSpacer();
   const body = medium ? centeredRow(w) : w;
-  if (medium) {
-    addCar(body, 182, 96);
-    body.addSpacer(5);
-  } else {
-    const width = small ? 130 : family.startsWith("extraLarge") ? 440 : 280;
-    addCar(w, width, Math.round(width * 0.52)).centerAlignImage();
-  }
   const info = medium ? body.addStack() : w;
   if (medium) info.layoutVertically();
   const timeRow = centeredRow(info);
@@ -464,7 +457,14 @@ function widget(state, error) {
   const dateRow = centeredRow(info);
   label(dateRow, s ? parkedLabel + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", small ? 9 : 11, muted);
   dateRow.addSpacer();
-  if (medium) body.addSpacer();
+  if (medium) {
+    body.addSpacer(5);
+    addCar(body, 182, 96);
+    body.addSpacer();
+  } else {
+    const width = small ? 130 : family.startsWith("extraLarge") ? 440 : 280;
+    addCar(w, width, Math.round(width * 0.52)).centerAlignImage();
+  }
   w.addSpacer();
   if (s) {
     const place = centeredRow(w);

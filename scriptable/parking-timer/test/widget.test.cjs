@@ -16,7 +16,7 @@ function phone() {
     const labels = [], counters = [], rows = [], images = [], imageViews = [];
     class Stack {
       items = [];
-      addStack() { const s = new Stack(); rows.push(s); return s; }
+      addStack() { const s = new Stack(); rows.push(s); this.items.push(s); return s; }
       addText(s) { this.items.push(s); labels.push(s); return {}; }
       addDate(date) { this.items.push("timer"); return { applyTimerStyle() { counters.push(date.getTime()); }, centerAlignText() {} }; }
       addImage(image) {
@@ -341,7 +341,12 @@ test("the heading, timer and pinned location have flexible space on both sides",
   const p = phone();
   await p.run("start");
   for (const family of ["small", "medium", "large"]) {
-    const { rows } = await p.run(null, null, "", family);
+    const { rows, widget, images } = await p.run(null, null, "", family);
+    const car = images.find(image => typeof image === "string" && image.startsWith("iVBOR"));
+    const body = family === "medium" ? rows.find(row => row.items.includes(car)) : widget;
+    const timerBlock = body.items.find(item => item?.items?.includes("timer") ||
+      item?.items?.some(child => child?.items?.includes("timer")));
+    assert.ok(timerBlock && body.items.indexOf(timerBlock) < body.items.indexOf(car), family);
     for (const item of ["parkingsign.circle.fill", "timer", "mappin.circle.fill"]) {
       const row = rows.find(row => row.items.includes(item));
       assert.equal(row.items[0], "flex");

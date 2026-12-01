@@ -5,6 +5,23 @@ const shop = "https://shop.10086.cn/i/";
 const plans = shop + "?f=packremainqry";
 const ssoCheck = "https://login.10086.cn/SSOCheck.action?channelID=12003&backUrl=" + encodeURIComponent(shop);
 
+const webSteps = [];
+const webReportKey = "china-mobile.last-web-query.";
+function saveWebReport() {
+  if (!webSteps.length) return;
+  const context = config.runsInWidget ? "后台" : "前台";
+  try {
+    Keychain.set(webReportKey + context, context + " " + shortDate(new Date().toISOString()) + "\n" + webSteps.join(" → "));
+  } catch (_) { /* Diagnostics must not interrupt the query. */ }
+}
+
+function lastWebReports() {
+  try {
+    return ["后台", "前台"].map(context => webReportKey + context)
+      .filter(key => Keychain.contains(key)).map(key => Keychain.get(key)).join("\n");
+  } catch (_) { return ""; }
+}
+
 function shortDate(iso) {
   if (!iso) return "";
   const formatter = new DateFormatter();
@@ -202,6 +219,7 @@ async function readLoaded(view, kind, waitMs) {
 
 async function readPage(view, kind, deadline, url = kind === "balance" ? shop : plans) {
   let timer;
+  let result;
   try {
     const left = deadline - Date.now();
     if (left <= 0) return { unavailable: "timeout" };
@@ -214,9 +232,16 @@ async function readPage(view, kind, deadline, url = kind === "balance" ? shop : 
       if (remaining <= 0) return { unavailable: "timeout" };
       return readLoaded(view, kind, Math.min(remaining, 4500));
     };
-    return await Promise.race([limit, load()]);
-  } catch (_) { return { unavailable: "connection" }; }
-  finally { timer?.invalidate(); }
+    result = await Promise.race([limit, load()]);
+  } catch (_) { result = { unavailable: "connection" }; }
+  finally {
+    timer?.invalidate();
+    const page = url === ssoCheck ? "恢复登录" : kind === "balance" ? "余额页" : "套餐页";
+    const status = !result || result.unavailable === "timeout" ? "超时" : result.unavailable ? "连接失败" :
+      result.login ? "要求验证" : result.balanceFen || result.remainingKB || result.voice ? "已读到数据" : "无可识别读数";
+    webSteps.push(page + status);
+  }
+  return result;
 }
 
 async function query(showLogin, existingView) {
@@ -353,6 +378,7 @@ function missingStatus(missing) {
 async function configure() {
   const menu = new Alert();
   menu.title = "中国移动";
+  menu.message = lastWebReports();
   menu.addAction("立即查询");
   menu.addAction("登录中国移动");
   menu.addAction("设置刷新间隔");
@@ -384,6 +410,7 @@ async function main() {
   const action = manual ? await configure() : "query";
   if (!action) return;
   const result = await loadUsage(action);
+  saveWebReport();
   const widget = draw(result.data, result.status, result.nextRefresh);
   Script.setWidget(widget);
   if (config.runsInApp) await widget.presentSmall();

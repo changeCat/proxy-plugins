@@ -503,6 +503,7 @@ test("login in Scriptable → verified session → widget queries without Loon, 
     browser: () => '{"result":-10001}' });
   assert.deepEqual(expired.slice(0, -1), live);
   assert.equal(expired.at(-1), "后台会话不可用 · 点此刷新");
+  assert.match([...p.keychain.entries()].find(([key]) => key.startsWith("china-telecom.last-web-query.default."))[1], /要求验证/);
   assert.ok([...p.files.values()].every(raw => !raw.includes("fixture") && !raw.includes("realTimeFee")));
 });
 

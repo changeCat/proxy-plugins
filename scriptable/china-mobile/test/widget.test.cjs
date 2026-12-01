@@ -299,6 +299,7 @@ test("a stuck desktop navigation yields to one overall deadline and preserves su
   const failed = await p.render();
   assert.deepEqual(failed.requested, [shop, plans]);
   assert.equal(p.now - before, 8000);
+  assert.match(p.keychain.get("china-mobile.last-web-query.后台"), /余额页超时 → 套餐页超时/);
   assert.deepEqual(failed.labels, [...initial.labels, "网厅加载超时 · 点此重试"]);
   p.hang = plans;
   p.balance = "2.55";
