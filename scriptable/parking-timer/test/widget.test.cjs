@@ -101,6 +101,111 @@ test("short automatic disconnect keeps previous result; exactly 60s or a short m
   assert.equal(p.state().last.end - p.state().last.start, 1000);
 });
 
+test("short and extended CarPlay visits keep overnight parking, navigation, note and the preceding history", async () => {
+  const p = phone();
+  const previous = { id: "previous", start: p.now - 3 * 86400000, end: p.now - 2 * 86400000 };
+  p.seed({ active: null, last: previous });
+  const date = new Date(p.now - 86400000).toISOString();
+  await p.run(["start", "maps://?ll=40,-75", date]);
+  await p.run(null, ["把这个车位存为常用地点", "包月停车"], "家里");
+  await p.run(null, ["填写楼层或车位号", "保存"], "B2-106");
+  const parked = p.state().active;
+  for (const [elapsed, disconnect] of [
+    [60000, "start"], [15 * 60000, "start"], [2 * 3600000, ["start", "maps://?ll=40,-75", date]]
+  ]) {
+    await p.run("stop");
+    p.now += elapsed;
+    await p.run("stop");
+    p.gps = () => ({ latitude: 40.0001, longitude: -75, horizontalAccuracy: 6 });
+    await p.run(disconnect);
+    assert.deepEqual(p.state().active, parked);
+    assert.deepEqual(p.state().last, previous);
+    await p.run(null, ["找车"]);
+    assert.equal(new URL(p.maps.at(-1)).searchParams.get("daddr"), "40,-75");
+  }
+});
+
+test("a different place or uncertain GPS records a new parking session regardless of duration", async () => {
+  for (const [elapsed, latitude, accuracy] of [
+    [3600000, 40.001, 5], [30000, 40.001, 5], [900000, 40, 60], [30000, 40, undefined],
+    [30000, 40.00039, 5] // ~43 m apart plus the two 5 m error estimates.
+  ]) {
+    const p = phone();
+    p.gps = () => ({ latitude: 40, longitude: -75, horizontalAccuracy: 5 });
+    await p.run("start");
+    const parked = p.state().active;
+    p.now += 7200000;
+    const end = p.now;
+    await p.run("stop");
+    p.now += elapsed;
+    p.gps = () => ({ latitude, longitude: -75, horizontalAccuracy: accuracy });
+    if (accuracy === 60) p.timeout = 1;
+    await p.run("start");
+    assert.equal(p.state().last.id, parked.id);
+    assert.equal(p.state().last.end, end);
+    assert.equal(p.state().active.start, p.now);
+    assert.equal(p.state().active.place.lat, latitude);
+  }
+});
+
+test("a round trip back to the garage can be split once using the actual connection and disconnection times", async () => {
+  const p = phone();
+  await p.run(["start", "maps://?ll=40,-75"]);
+  await p.run(null, ["填写楼层或车位号", "保存"], "B2-106");
+  const original = p.state().active;
+  p.now += 86400000;
+  const departure = p.now;
+  await p.run("stop");
+  p.now += 3600000;
+  const arrival = p.now;
+  await p.run(["start", "maps://?ll=40.0001,-75"]);
+  assert.deepEqual(p.state().active, original);
+  p.now += 60000;
+  const split = "实际开走又返回，分开计时";
+  await p.run(null, [split]);
+  assert.deepEqual(p.state().last, { ...original, end: departure });
+  assert.equal(p.state().active.start, arrival);
+  assert.equal(p.state().active.place.lat, 40.0001);
+  await p.run(null, ["关闭"]);
+  assert.ok(!p.actions.includes(split));
+});
+
+test("manual parking takes precedence over a recent CarPlay connection", async () => {
+  const p = phone();
+  p.gps = () => ({ latitude: 40, longitude: -75, horizontalAccuracy: 5 });
+  await p.run("start");
+  p.now += 7200000;
+  await p.run("stop");
+  p.now += 10000;
+  await p.run("manual-start");
+  assert.equal(p.state().active.start, p.now);
+  await p.run("manual-stop");
+  p.now += 10000;
+  await p.run("start");
+  assert.equal(p.state().active.start, p.now);
+});
+
+test("a late fix from a possible visit cannot restore the old parking over the next stop", async () => {
+  const p = phone();
+  await p.run(["start", "maps://?ll=40,-75"]);
+  p.now += 7200000;
+  await p.run("stop");
+  const overnight = p.state().last;
+  p.now += 30000;
+  let release;
+  p.gps = () => new Promise(resolve => { release = resolve; });
+  const disconnect = p.run("start");
+  p.now += 10000;
+  await p.run("stop");
+  await p.run(["start", "maps://?ll=41,-75"]);
+  const next = p.state().active;
+  release({ latitude: 40, longitude: -75, horizontalAccuracy: 5 });
+  await disconnect;
+  assert.equal(next.place.lat, 41);
+  assert.deepEqual(p.state().active, next);
+  assert.deepEqual(p.state().last, overnight);
+});
+
 test("a late GPS fix cannot change the next parking location", async () => {
   const p = phone();
   let release;

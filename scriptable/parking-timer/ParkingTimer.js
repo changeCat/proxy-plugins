@@ -5,6 +5,7 @@
 const fm = FileManager.local();
 const file = fm.joinPath(fm.libraryDirectory(), "parking-timer-v1.json");
 const shortDisconnect = 60000;
+const visitRadius = 50; // metres, including both location uncertainties
 const day = 86400000;
 const zoneRadius = 100; // metres
 const timedOut = Symbol("timedOut");
@@ -33,6 +34,7 @@ function readState() {
   const records = rentalMode ? garage.rental || { active: null, last: null } : own.records;
   const vehicleName = rentalMode ? "临时用车" : (garage.cars?.length || garage.name ? own.name : "");
   const state = { active: records.active, last: records.last, zones: records.zones, rentalMode, ownedId: own.id, vehicleName,
+    recentConnection: records.recentConnection, returnToPlace: records.returnToPlace,
     imageFile: rentalMode ? null : records.imageFile };
   for (const key of ["active", "last"]) {
     const s = state[key];
@@ -49,7 +51,9 @@ function save(state) {
   const garage = readGarage();
   const own = selectedCar(garage);
   if ((garage.rentalMode === true) !== state.rentalMode || own.id !== state.ownedId) return;
-  const records = { active: state.active, last: state.last, zones: state.zones };
+  const records = { active: state.active, last: state.last, zones: state.zones,
+    recentConnection: state.active ? undefined : state.recentConnection,
+    returnToPlace: state.active && state.returnToPlace?.id === state.active.id ? state.returnToPlace : undefined };
   if (state.rentalMode) garage.rental = records;
   else Object.assign(own.records, records);
   fm.writeString(file, JSON.stringify(garage));
@@ -62,6 +66,10 @@ function switchVehicle(garage, toRental, ownedId = garage.ownedId || "primary") 
     const s = garage.rental.active;
     garage.rental.last = { ...s, end: Math.max(s.start, Date.now()) };
     garage.rental.active = null;
+  }
+  if (garage.rentalMode && garage.rental) {
+    delete garage.rental.recentConnection;
+    delete garage.rental.returnToPlace;
   }
   garage.rentalMode = toRental;
   garage.ownedId = ownedId;
@@ -169,7 +177,7 @@ function canMarkPlace(place) {
     (place.accuracy == null || (place.accuracy >= 0 && place.accuracy <= zoneRadius));
 }
 
-function matchZone(zones, place) {
+function matchZone(zones, place, radius = zoneRadius) {
   if (!Number.isFinite(place?.accuracy) || place.accuracy < 0 || place.accuracy > zoneRadius) return null;
   const rad = Math.PI / 180;
   let match = null;
@@ -179,7 +187,7 @@ function matchZone(zones, place) {
     const north = (place.lat - point.lat) * rad;
     const east = ((place.lon - point.lon + 540) % 360 - 180) * rad * Math.cos(place.lat * rad);
     const metres = Math.hypot(north, east) * 6371000;
-    if (metres + place.accuracy > zoneRadius) continue;
+    if (metres + place.accuracy > radius) continue;
     if (match) return null;
     match = zone;
   }
@@ -237,8 +245,9 @@ async function samplePlace() {
   return { place: best, issue };
 }
 
-async function locate(id) {
+async function locate(id, visit) {
   const { place, issue } = await samplePlace();
+  if (visit && restoreAfterVisit(readState(), id, visit, place)) return;
   if (!place) { updatePlace(id, null, issue); return issue; }
   if (!updatePlace(id, place)) return;
   let addresses;
@@ -283,6 +292,27 @@ function offerMapTime(active, time, issue) {
   return issue + " 如果这个时间属于当前车辆，请在 Scriptable 里打开 ParkingTimer，选择「仅校准停入时间」。";
 }
 
+// A fixed map pin is an explicit location. A phone fix needs reported accuracy.
+function visitAccuracy(place) {
+  if (!canMarkPlace(place)) return Infinity;
+  return place.accuracy ?? (place.source === "shared-pin" ? 0 : Infinity);
+}
+
+function restoreAfterVisit(state, id, visit, place) {
+  const active = state.active;
+  if (active?.id !== id || active.place || active.note || active.timeFromMaps) return false;
+  const previous = visit.parking.place;
+  const accuracy = visitAccuracy(previous) + visitAccuracy(place);
+  if (accuracy > visitRadius || !matchZone([previous], { ...gpsPoint(place), accuracy }, visitRadius)) return false;
+  // Endpoints alone cannot distinguish staying parked from driving a round trip.
+  state.returnToPlace = { id: visit.parking.id, connected: visit.at, disconnected: active.start, place };
+  state.active = visit.parking;
+  if (state.active.zone) state.active.zone = state.zones?.find(zone => zone.id === state.active.zone.id) || null;
+  state.last = visit.previousLast;
+  save(state);
+  return true;
+}
+
 async function start(auto, parkedLink, parkedAt) {
   const state = readState();
   if (state.active) {
@@ -309,14 +339,16 @@ async function start(auto, parkedLink, parkedAt) {
     return summary(latest);
   }
   const s = { id: UUID.string(), start: Date.now(), auto, note: "", place: null };
+  const visit = auto && state.recentConnection?.at <= s.start ? state.recentConnection : null;
   state.active = s;
   save(state);
   let dateIssue;
   if (parkedLink === undefined) {
-    await locate(s.id);
+    await locate(s.id, visit);
   } else {
     const place = await sharedPin(parkedLink, "shortcut");
     const latest = readState();
+    if (visit && restoreAfterVisit(latest, s.id, visit, place)) return summary(latest);
     if (latest.active?.id === s.id && !latest.active.place) {
       const { time, overlap, issue } = parkedTime(parkedAt, latest.last?.end, s.start);
       if (parkedAt != null) dateIssue = issue;
@@ -345,6 +377,8 @@ function stop(auto) {
   delete s.pendingMapTime;
   const end = Math.max(s.start, Date.now());
   const brief = auto && s.auto && end - s.start < shortDisconnect;
+  state.recentConnection = auto && visitAccuracy(s.place) <= visitRadius
+    ? { at: end, parking: s, previousLast: state.last } : undefined;
   if (!brief) state.last = { ...s, end };
   state.active = null;
   save(state);
@@ -815,6 +849,16 @@ async function menu(state) {
   const links = parkingLinks(state);
   if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
   option(state.active ? "更正停车位置" : "选择停车地点", () => correctParking(state));
+  const visit = state.returnToPlace;
+  if (state.active && visit?.id === s.id) option("实际开走又返回，分开计时", () => {
+    const current = readState();
+    if (current.active?.id !== s.id || current.returnToPlace?.disconnected !== visit.disconnected) return;
+    current.last = { ...current.active, end: Math.max(current.active.start, visit.connected) };
+    const place = visit.place;
+    const zone = matchZone(current.zones, { ...gpsPoint(place), accuracy: visitAccuracy(place) });
+    current.active = { id: UUID.string(), start: visit.disconnected, auto: true, note: "", place, zone };
+    save(current);
+  });
   if (!state.active && links.pin) option("查看上次停车位置", () => Safari.open(links.pin));
   if (canMarkPlace(s?.place) && !savedZone) {
     option(state.active ? "把这个车位存为常用地点" : "把上次车位存为常用地点", () => parkingZones(state));
