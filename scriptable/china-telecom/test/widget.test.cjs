@@ -45,7 +45,10 @@ function phone() {
         if (offline) throw Error();
         assert.equal(this.onRedirect(), null);
         let reply;
-        if (this.url.startsWith("https://e.189.cn/store/user/")) {
+        if (this.url.startsWith("https://appgologin.189.cn:9031/") || this.url.startsWith("https://appfuwu.189.cn:9021/")) {
+          assert.equal(this.method, "POST");
+          reply = options.app(this.url, JSON.parse(this.body));
+        } else if (this.url.startsWith("https://e.189.cn/store/user/")) {
           assert.equal(this.method, "POST");
           reply = options.web(this.url, this.headers.Cookie);
         } else if (this.url.startsWith(base + "/")) {
@@ -78,6 +81,7 @@ function phone() {
       async presentSmall() {}
     }
     class WebView {
+      async loadHTML(html) { assert.doesNotMatch(html, /https?:/); this.blank = true; }
       async loadURL(url) {
         assert.ok(["https://e.189.cn/index.do", "https://e.dlife.cn/portal/web/index.html"].includes(url));
         options.visited?.push(url);
@@ -94,6 +98,7 @@ function phone() {
         this.raw = options.browser(req.url);
       }
       async evaluateJavaScript(js, callback) {
+        if (this.blank) return vm.runInNewContext(js, { crypto: require("node:crypto").webcrypto, TextEncoder, btoa });
         if (js === "location.origin") {
           if (this.portal === options.atEntry && options.entryPendingReads > 0) {
             options.entryPendingReads--;
@@ -131,11 +136,15 @@ function phone() {
       addAction(label) { this.actions.push(label); }
       addCancelAction() {}
       addTextField() {}
-      textFieldValue() { return options.interval; }
-      async presentAlert() { return this.actions.indexOf(this.title === "自动刷新间隔" ? "保存" : options.action); }
+      addSecureTextField() {}
+      textFieldValue(i) { return options.fields ? options.fields[i] || "" : options.interval; }
+      async presentAlert() {
+        const selected = options.actions?.[this.title] || (this.title === "自动刷新间隔" ? "保存" : options.action);
+        return this.actions.indexOf(selected);
+      }
     }
     await vm.runInNewContext("(async () => {" + widget + "})()", {
-      Request, ListWidget, WebView, Alert, Timer: { schedule(ms, repeat, fn) { fn(); } },
+      Request, ListWidget, WebView, Alert, UUID: { string: require("node:crypto").randomUUID }, Timer: { schedule(ms, repeat, fn) { fn(); } },
       args: options.args || {}, config: { runsInApp: !!options.action || options.tap, runsInWidget: options.widget },
       URLScheme: { forRunningScript: () => "scriptable:///run/ChinaTelecom" },
       Keychain: { contains: k => keychain.has(k), get: k => keychain.get(k), set: (k, v) => keychain.set(k, v),
@@ -164,6 +173,139 @@ function phone() {
   }
   return { get, capture, render, store, files, keychain, provision: cookie => run(undefined, undefined, "default", cookie) };
 }
+
+const appProfileKey = "china-telecom.app-account.default";
+const appOK = data => ({ status: 200, body: JSON.stringify(data) });
+const sampleUsage = appOK({ responseData: { resultCode: "0000", data: {
+  balanceInfo: { indexBalanceDataInfo: { balance: "3.08" } }, flowInfo: { commonFlow: { used: "12", balance: "1048576" } },
+  voiceInfo: { voiceDataInfo: { total: "200", used: "0" } }
+} } });
+const appExpired = appOK({ headerInfos: { code: "X201" } });
+const loginOK = appOK({ responseData: { resultCode: "0000", data: {
+  loginSuccessResult: { token: "new-token", provinceCode: "p", cityCode: "c" }
+} } });
+
+function appPhone(cookie = "") {
+  const p = phone();
+  p.keychain.set(appProfileKey, JSON.stringify({ phone: "13800000001", password: "100001", device: "1234567890123456",
+    revision: "first", cacheId: "mock-cache", token: "old-token", cookie }));
+  return p;
+}
+
+test("password setup uses local encryption, then saved token; widget cache and manual refresh skip login", async () => {
+  const p = phone();
+  const calls = [];
+  const app = (url, body) => {
+    calls.push(body.headerInfos.code);
+    if (url.includes("userLoginNormal")) {
+      const field = body.content.fieldData;
+      assert.equal(Buffer.from(field.loginAuthCipherAsymmertric, "base64").length, 128);
+      assert.equal(field.deviceUid.length, 16);
+      return loginOK;
+    }
+    assert.equal(body.headerInfos.token, "new-token");
+    return sampleUsage;
+  };
+  const labels = await p.render(false, pairing, null, null, { app, action: "手机号和服务密码",
+    actions: { "掌厅账号": "保存并查询", "沿用同号码的备用 Cookie？": "仅使用掌厅账号" }, fields: ["13800000001", "100001"] });
+  assert.ok(labels.includes("3.08 元") && labels.includes("1 GB") && labels.includes("200 分钟"));
+  await p.render(false, pairing, null, null, { app, widget: true });
+  await p.render(false, pairing, null, null, { app, action: "立即查询" });
+  assert.deepEqual(calls, ["userLoginNormal", "qryImportantData", "qryImportantData"]);
+  assert.doesNotMatch([...p.files.values()].join(), /13800000001|new-token|100001/);
+});
+
+test("token expiry checks the same account cookie before considering password", async () => {
+  const p = appPhone("fixture=1");
+  const calls = [];
+  const labels = await p.render(false, pairing, (url, cookie) => {
+    assert.equal(cookie, "fixture=1");
+    calls.push("cookie");
+    return appOK(url.includes("balance.do") ? { totalBalanceAvailable: 200 } : { totalCommon: 150, usageCommon: 20 });
+  }, null, { app: (url, body) => { calls.push(body.headerInfos.code); return appExpired; } });
+  assert.ok(labels.includes("2.00 元"));
+  assert.deepEqual(calls, ["qryImportantData", "cookie", "cookie"]);
+});
+
+test("ambiguous token or cookie failures never submit the password", async () => {
+  for (const [tokenReply, cookieReply] of [
+    [null, 401], [{ status: 429, body: "" }, 401], [appOK(null), 401], [appOK({}), 401],
+    [appExpired, 503], [appExpired, 200], [appExpired, "partial"]
+  ]) {
+    const p = appPhone("fixture=1");
+    const calls = [];
+    await p.render(false, pairing, url => {
+      if (cookieReply === "partial") return url.includes("balance.do") ? appOK({ totalBalanceAvailable: 0 }) : { status: 401, body: "" };
+      return { status: cookieReply, body: "malformed" };
+    }, null, { app: (url, body) => {
+      calls.push(body.headerInfos.code);
+      if (!tokenReply) throw Error("timeout");
+      return tokenReply;
+    } });
+    assert.deepEqual(calls, ["qryImportantData"]);
+  }
+});
+
+test("explicit expiration of both credentials permits one login, and carrier refusal pauses later retries", async () => {
+  for (const success of [true, false]) {
+    const p = appPhone("fixture=1");
+    const calls = [];
+    const app = (url, body) => {
+      calls.push(body.headerInfos.code);
+      if (url.includes("userLoginNormal")) return success ? loginOK : appOK({ responseData: { resultCode: "3006" } });
+      return body.headerInfos.token === "new-token" ? sampleUsage : appExpired;
+    };
+    const cookie = () => appOK({ result: -10001 });
+    await p.render(false, pairing, cookie, null, { app });
+    await p.render(false, pairing, cookie, null, { app, action: "立即查询" });
+    assert.equal(calls.filter(k => k === "userLoginNormal").length, 1);
+    const profile = JSON.parse(p.keychain.get(appProfileKey));
+    if (success) assert.equal(profile.token, "new-token");
+    else assert.match(profile.pause, /设备/);
+  }
+});
+
+test("a newly issued token rejected immediately pauses authentication across later refreshes", async () => {
+  const p = appPhone();
+  const calls = [];
+  const app = (url, body) => {
+    calls.push(body.headerInfos.code);
+    return url.includes("userLoginNormal") ? loginOK : appExpired;
+  };
+  await p.render(false, pairing, null, null, { app });
+  const stored = JSON.parse(p.keychain.get(appProfileKey));
+  assert.match(stored.pause, /新登录凭据/);
+  stored.loginAt = Date.now() - 7200000;
+  p.keychain.set(appProfileKey, JSON.stringify(stored));
+  await p.render(false, pairing, null, null, { app });
+  assert.equal(calls.filter(k => k === "userLoginNormal").length, 1);
+});
+
+test("local RSA block matches OpenSSL with known nonzero padding", () => {
+  const { publicEncrypt, constants, createPublicKey } = require("node:crypto");
+  const pem = [
+    "-----BEGIN PUBLIC KEY-----",
+    "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDBkLT15ThVgz6/NOl6s8GNPofd",
+    "WzWbCkWnkaAm7O2LjkM1H7dMvzkiqdxU02jamGRHLX/ZNMCXHnPcW/sDhiFCBN18",
+    "qFvy8g6VYb9QtroI09e176s+ZCtiv7hbin2cCTj99iUpnEloZm19lwHyo69u5UMi",
+    "PMpq0/XKBO8lYhN/gwIDAQAB",
+    "-----END PUBLIC KEY-----"
+  ];
+  const key = createPublicKey(pem.join("\n"));
+  const text = "example-test-login";
+  const block = Buffer.alloc(128, 0x51);
+  block[0] = 0;
+  block[1] = 2;
+  block[127 - text.length] = 0;
+  block.write(text, 128 - text.length);
+  const expected = publicEncrypt({ key, padding: constants.RSA_NO_PADDING }, block);
+  const start = widget.indexOf("function encryptLogin(");
+  const end = widget.indexOf("function appTimestamp()", start);
+  const actual = vm.runInNewContext("(" + widget.slice(start, end) + ")(text)", {
+    text, TextEncoder, btoa, crypto: { getRandomValues: bytes => bytes.fill(0x51) }
+  });
+  assert.equal(actual, expected.toString("base64"));
+});
 
 test("response → scoped JSON → widget, including zero, amounts and original dates", async () => {
   const p = phone();
