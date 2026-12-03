@@ -194,11 +194,13 @@ function appPhone(cookie = "") {
 
 test("password setup uses local encryption, then saved token; widget cache and manual refresh skip login", async () => {
   const p = phone();
+  const password = " Demo#Pass9 ";
   const calls = [];
   const app = (url, body) => {
     calls.push(body.headerInfos.code);
     if (url.includes("userLoginNormal")) {
       const field = body.content.fieldData;
+      assert.equal(field.authentication, Array.from(password, c => String.fromCharCode(c.charCodeAt(0) + 2)).join(""));
       assert.equal(Buffer.from(field.loginAuthCipherAsymmertric, "base64").length, 128);
       assert.equal(field.deviceUid.length, 16);
       return loginOK;
@@ -207,12 +209,12 @@ test("password setup uses local encryption, then saved token; widget cache and m
     return sampleUsage;
   };
   const labels = await p.render(false, pairing, null, null, { app, action: "手机号和服务密码",
-    actions: { "掌厅账号": "保存并查询", "沿用同号码的备用 Cookie？": "仅使用掌厅账号" }, fields: ["13800000001", "100001"] });
+    actions: { "掌厅账号": "保存并查询", "沿用同号码的备用 Cookie？": "仅使用掌厅账号" }, fields: ["13800000001", password] });
   assert.ok(labels.includes("3.08 元") && labels.includes("1 GB") && labels.includes("200 分钟"));
   await p.render(false, pairing, null, null, { app, widget: true });
   await p.render(false, pairing, null, null, { app, action: "立即查询" });
   assert.deepEqual(calls, ["userLoginNormal", "qryImportantData", "qryImportantData"]);
-  assert.doesNotMatch([...p.files.values()].join(), /13800000001|new-token|100001/);
+  assert.doesNotMatch([...p.files.values()].join(), /13800000001|new-token|Demo#Pass9/);
 });
 
 test("token expiry checks the same account cookie before considering password", async () => {

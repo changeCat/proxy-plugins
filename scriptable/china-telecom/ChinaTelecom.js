@@ -801,7 +801,8 @@ async function passwordSession(profile, attempt) {
   const code = String(reply?.resultCode || body?.headerInfos?.code || "");
   const messages = { "3005": "电信要求安全验证", "3006": "电信要求验证设备", "3007": "电信提示登录过于频繁",
     "3008": "电信账号已锁定", "3009": "电信服务密码已锁定" };
-  throw Error(messages[code] || "掌厅登录未成功，请核对服务密码或设备验证");
+  const reference = /^[A-Za-z]?\d{1,6}$/.test(code) && code !== "0000" ? "（" + code + "）" : "";
+  throw Error(messages[code] || "掌厅登录未成功" + reference + "，请确认掌厅凭据或验证要求");
 }
 
 function appReadings(raw) {
@@ -914,7 +915,7 @@ async function configureApp() {
   const prior = getAppAccount();
   const form = new Alert();
   form.title = "掌厅账号";
-  form.message = "输入本机号码和六位服务密码。已有账号留空可保留密码和备用 Cookie；Cookie 填 - 可移除。";
+  form.message = "填写中国电信手机营业厅使用的服务密码。天翼账号网页登录请选「登录中国电信」。编辑同一号码时留空可保留密码和 Cookie，Cookie 填 - 可移除。";
   form.addTextField("手机号", prior?.phone || "");
   form.addSecureTextField("服务密码");
   form.addSecureTextField("同一号码的 e.dlife.cn 查询 Cookie（可选）");
@@ -924,15 +925,19 @@ async function configureApp() {
   if (await form.presentAlert() < 0) return null;
   const phone = form.textFieldValue(0).trim();
   const same = phone === prior?.phone ? prior : null;
-  const password = form.textFieldValue(1).trim() || same?.password || "";
+  const password = form.textFieldValue(1) || same?.password || "";
   const inputCookie = form.textFieldValue(2).trim();
   const trustedDevice = form.textFieldValue(3).trim();
   let cookie = inputCookie === "-" ? "" : inputCookie || same?.cookie || "";
   let cookieSource = inputCookie ? "portal" : same?.cookieSource || "portal";
-  if (!/^1[3-9]\d{9}$/.test(phone) || !/^\d{6}$/.test(password) ||
-      (cookie && (!cookie.includes("=") || /[\r\n]/.test(cookie))) || !/^[\w-]{0,128}$/.test(trustedDevice)) {
+  let problem;
+  if (!/^1[3-9]\d{9}$/.test(phone)) problem = "请输入有效的 11 位手机号";
+  else if (!password.trim()) problem = "请输入手机营业厅的服务密码";
+  else if (cookie && (!cookie.includes("=") || /[\r\n]/.test(cookie))) problem = "请核对备用 Cookie";
+  else if (!/^[\w-]{0,128}$/.test(trustedDevice)) problem = "请核对可选的设备 ID";
+  if (problem) {
     const warning = new Alert();
-    warning.title = "请核对手机号、六位密码或可选设置";
+    warning.title = problem;
     warning.addAction("好");
     await warning.presentAlert();
     return null;
