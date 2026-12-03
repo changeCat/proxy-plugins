@@ -267,6 +267,24 @@ test("explicit expiration of both credentials permits one login, and carrier ref
   }
 });
 
+test("1022 reports SMS only when the carrier explicitly requests it and pauses password retries", async () => {
+  for (const [reason, sms] of [["请使用短信验证码登录", true], ["当前无法发送短信验证码", false], ["", false]]) {
+    const p = appPhone();
+    let attempts = 0;
+    const app = url => {
+      if (!url.includes("userLoginNormal")) return appExpired;
+      attempts++;
+      return appOK({ responseData: { resultCode: "1022", resultDesc: reason } });
+    };
+    await p.render(false, pairing, null, null, { app });
+    await p.render(false, pairing, null, null, { app });
+    const pause = JSON.parse(p.keychain.get(appProfileKey)).pause;
+    assert.match(pause, /1022/);
+    assert.equal(pause.includes("电信要求短信验证"), sms);
+    assert.equal(attempts, 1);
+  }
+});
+
 test("a newly issued token rejected immediately pauses authentication across later refreshes", async () => {
   const p = appPhone();
   const calls = [];

@@ -802,6 +802,11 @@ async function passwordSession(profile, attempt) {
   const messages = { "3005": "电信要求安全验证", "3006": "电信要求验证设备", "3007": "电信提示登录过于频繁",
     "3008": "电信账号已锁定", "3009": "电信服务密码已锁定" };
   const reference = /^[A-Za-z]?\d{1,6}$/.test(code) && code !== "0000" ? "（" + code + "）" : "";
+  // Display the carrier's requested action without storing raw responses or identifiers.
+  const reasons = [reply?.resultDesc, body?.headerInfos?.reason].filter(s => typeof s === "string");
+  if (!messages[code] && reasons.some(s => /(?:请(?:先|使用|通过|进行|完成|输入|获取|采用|用)*|需要|必须)(?:手机)?短信(?:验证码|验证|登录)/.test(s))) {
+    throw Error("电信要求短信验证" + reference);
+  }
   throw Error(messages[code] || "掌厅登录未成功" + reference + "，请确认掌厅凭据或验证要求");
 }
 
@@ -984,6 +989,7 @@ async function configure(existing, website) {
   alert.title = "中国电信 · " + account;
   const profile = getAppAccount();
   alert.message = profile ? "掌厅账号 · 尾号 " + profile.phone.slice(-4) : "可用手机号和服务密码查询话费和流量。";
+  if (profile?.pause) alert.message += "\n" + profile.pause;
   if (!profile && website) alert.message = lastWebReports() || alert.message;
   const choices = [];
   if (existing || website || profile) choices.push(["立即查询", "query"]);
