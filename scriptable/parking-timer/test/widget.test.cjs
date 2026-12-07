@@ -48,11 +48,6 @@ function phone() {
     class Clock extends Date { static now() { return options.now; } }
     await vm.runInNewContext("(async () => {" + code + "})()", {
       args: { shortcutParameter: param, queryParameters: options.query, ...options.shared }, config: { runsInWidget: param == null && !choices, runsInApp: !!choices && !options.shared, runsInActionExtension: !!options.shared, widgetFamily: family },
-      CallbackURL: class {
-        constructor(url) { this.url = url; }
-        addParameter(key, value) { this[key] = value; }
-        open() { return options.callback(this.url, this.name); }
-      },
       Request: options.Request,
       Image: { fromData: data => data }, Data: { fromBase64String: value => value },
       Device: { systemVersion: () => options.ios || "26.0" },
@@ -429,55 +424,78 @@ test("offline GPS leaves several candidates for selection and old empty records 
   assert.equal(p.state().active.locationIssue, undefined);
 });
 
-test("tapping an old empty record reads the Maps marker and associates the nearest saved garage", async () => {
+test("a missing fix opens the system marker without a helper, including taps on a cached old widget", async () => {
   const p = phone(), start = p.now - 3 * 86400000;
   const active = { id: "old", start, place: null, note: "B2", locationIssue: "地图没有返回固定车位，可更正停车位置" };
   const zone = { id: "monthly", name: "包月车库", type: "包月", lat: 40, lon: -75 };
   p.seed({ active, last: null, zones: [{ ...zone, id: "other", lat: 40.0008 }, zone] });
-  let calls = 0, gps = 0;
+  let gps = 0;
   p.gps = () => { gps++; throw Error("away"); };
-  p.callback = (url, name) => {
-    calls++;
-    assert.equal(url, "shortcuts://x-callback-url/run-shortcut");
-    assert.equal(name, "读取地图停车标记");
-    return { result: "40.0001\n-75" };
-  };
-  const widget = await p.run();
-  assert.ok(widget.labels.includes("等待补全停车位置"));
-  assert.equal(calls, 0);
-  p.query = Object.fromEntries(new URL(widget.widget.url).searchParams);
-  await p.run(null, ["好"]);
-  assert.deepEqual(p.state().active, { id: "old", start, note: "B2", zone,
-    place: { lat: 40.0001, lon: -75, source: "shared-pin", coordinateSource: "gps" } });
-  assert.equal(new URL((await p.run()).widget.url).searchParams.get("daddr"), "40,-75");
+  const marker = "https://maps.apple.com/place?place-id=parked-car";
+  for (const size of ["small", "medium", "accessoryRectangular"]) {
+    const result = await p.run(null, null, "", size);
+    assert.equal(result.widget.url, marker);
+    if (size === "medium") assert.ok(result.rows.some(row => row.url === marker));
+  }
+  p.query = { syncParking: "old" };
   await p.run(null, []);
-  assert.equal(calls, 1);
+  assert.deepEqual(p.maps, [marker]);
+  assert.deepEqual(p.state().active, active);
+  await p.run("sync\n40.0001\n-75");
+  assert.deepEqual(p.state().active.zone, zone);
+  assert.equal(p.state().active.start, start);
+  // Even an old tap now opens the corrected route.
+  await p.run(null, []);
+  assert.equal(new URL(p.maps.at(-1)).searchParams.get("daddr"), "40,-75");
+  p.query = { syncParking: "previous-session" };
+  await p.run(null, []);
+  assert.equal(p.maps.length, 2);
   assert.equal(gps, 0);
 });
 
-test("missing, distant and late Maps markers cannot assign a garage from its being the only saved place", async () => {
+test("a missing or distant Maps fix cannot assign the only saved garage", async () => {
   const p = phone();
   const active = { id: "old", start: p.now - 86400000, place: null };
   p.seed({ active, last: null, zones: [{ id: "monthly", lat: 40, lon: -75, type: "包月" }] });
-  for (const value of ["maps://?place-id=parked-car", "\n-75", "91\n-75", null]) {
-    p.callback = () => { if (value === null) throw Error("cancelled"); return { result: value }; };
-    await p.run(null, ["关联地图停车标记", "好"]);
+  for (const value of ["maps://?place-id=parked-car", "\n-75", "91\n-75", ""]) {
+    await p.run("sync\n" + value);
     assert.deepEqual(p.state().active, active);
   }
-  let finish;
-  p.callback = () => new Promise(resolve => { finish = resolve; });
-  p.query = { syncParking: "old" };
-  const pending = p.run(null, []);
-  const next = { ...active, id: "new" };
-  p.seed({ ...p.state(), active: next });
-  finish({ result: "40\n-75" });
-  await pending;
-  assert.deepEqual(p.state().active, next);
-  p.query = { syncParking: "new" };
-  p.callback = () => ({ result: "41\n-75" });
-  await p.run(null, ["好"]);
+  await p.run("sync\n41\n-75");
   assert.equal(p.state().active.place.lat, 41);
   assert.equal(p.state().active.zone, null);
+});
+
+test("the system-wide marker is never offered for history, a different car, or unsupported iOS", async () => {
+  const p = phone();
+  const active = { id: "old", start: p.now - 60000, place: null, auto: true };
+  for (const [ios, garage] of [
+    ["18.3", { active, last: null }],
+    ["26.0", { active: null, last: { ...active, end: p.now } }],
+    ["26.0", { active, last: null, cars: [{ id: "other", name: "白车", active: null, last: null }] }],
+    ["26.0", { active, last: null, rentalMode: true, rental: { active, last: null } }],
+    ["26.0", { active, last: null, rental: { active: null, last: { ...active, end: p.now } } }]
+  ]) {
+    p.ios = ios;
+    p.seed(garage);
+    assert.match((await p.run()).widget.url, /^scriptable:/);
+    await p.run(null, ["关闭"]);
+    assert.ok(!p.actions.includes("关联地图停车标记") && !p.actions.includes("查看地图停车标记"));
+  }
+});
+
+test("a single fixed Maps candidate already on the record automatically recognizes a monthly garage", async () => {
+  const p = phone();
+  const zone = { id: "home", type: "包月", name: "家里车库", lat: 40, lon: -75 };
+  const pin = { lat: 40.0001, lon: -75, source: "shared-pin", coordinateSource: "gps" };
+  const start = p.now - 60000;
+  p.seed({ active: { id: "old", start, place: null, mapCandidates: [pin] }, last: null, zones: [zone] });
+  const result = await p.run();
+  assert.ok(result.labels.includes(zone.name));
+  assert.deepEqual(result.counters, [start]);
+  assert.equal(new URL(result.widget.url).searchParams.get("daddr"), "40.0001,-75");
+  await p.run("stop");
+  assert.equal(p.state().last.zone.id, "home");
 });
 
 test("a Shortcuts automation with the Maps coordinates repairs only an outstanding session", async () => {
@@ -778,7 +796,7 @@ test("named household cars keep separate parking and navigation through CarPlay 
   assert.equal((await p.run("status")).output, "绿车 · 暂无停车记录");
 });
 
-test("menu and widget target the same fixed pin after walking away, or offer no route without a fix", async () => {
+test("menu and widget open the same fixed pin or the live system marker after walking away", async () => {
   for (const place of [null, { lat: 40, lon: -75 }]) {
     const p = phone();
     p.ios = "18.4.1";
@@ -793,9 +811,9 @@ test("menu and widget target the same fixed pin after walking away, or offer no 
       assert.equal(new URL(p.maps[0]).searchParams.get("dirflg"), "w");
       assert.ok((await p.run(null, null, "", "medium")).rows.some(row => row.url === p.maps[0]));
     } else {
-      await p.run(null, ["关闭"]);
-      assert.ok(!p.actions.includes("找车") && !p.actions.includes("查看停车落点"));
-      assert.ok(!(await p.run(null, null, "", "medium")).rows.some(row => row.url));
+      await p.run(null, ["查看地图停车标记"]);
+      assert.equal(p.maps[0], "https://maps.apple.com/place?place-id=parked-car");
+      assert.ok((await p.run(null, null, "", "medium")).rows.some(row => row.url === p.maps[0]));
     }
     assert.equal(requests, 0);
     assert.deepEqual(p.state().active.place, place);
