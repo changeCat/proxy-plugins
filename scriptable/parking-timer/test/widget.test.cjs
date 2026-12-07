@@ -443,7 +443,7 @@ test("tapping an old empty record reads the Maps marker and associates the neare
     return { result: "40.0001\n-75" };
   };
   const widget = await p.run();
-  assert.ok(widget.labels.includes("点此关联地图停车标记"));
+  assert.ok(widget.labels.includes("等待补全停车位置"));
   assert.equal(calls, 0);
   p.query = Object.fromEntries(new URL(widget.widget.url).searchParams);
   await p.run(null, ["好"]);
@@ -508,6 +508,101 @@ test("an existing Maps URL automation can use explicit parked-car coordinates to
   await p.run(["start", marker + "&coordinate=40.0001,-75"]);
   assert.deepEqual(p.state().active.zone, zone);
   assert.equal(p.state().active.start, start);
+});
+
+test("a widget refresh recognizes a garage saved after the original fix without locating the phone", async () => {
+  const p = phone(), start = p.now - 86400000;
+  const garage = { id: "monthly", lat: 40, lon: -75, type: "包月", name: "小区地库" };
+  let fixes = 0;
+  p.gps = () => { fixes++; return { latitude: 50, longitude: -75, horizontalAccuracy: 5 }; };
+  p.seed({ active: { id: "old", start, place: { lat: 40.0001, lon: -75, accuracy: 10 } }, last: null, zones: [garage] });
+  const w = await p.run();
+  assert.ok(w.labels.includes(garage.name));
+  assert.equal(new URL(w.widget.url).searchParams.get("daddr"), "40,-75");
+  assert.ok(w.labels.includes("1 天 0 小时"));
+  await p.run("stop");
+  assert.equal(p.state().last.zone.id, garage.id);
+  assert.equal(p.state().last.start, start);
+  assert.equal(fixes, 0);
+});
+
+test("reconnecting at a missing parking spot repairs history and a stationary visit resumes the overnight timer", async () => {
+  const p = phone(), end = p.now, start = end - 2 * 86400000;
+  const garage = { id: "monthly", lat: 40, lon: -75, type: "包月", name: "车库" };
+  const previous = { id: "prev", start: start - 60000, end: start - 1000 };
+  p.seed({ active: { id: "old", start, auto: true, note: "B2", place: null, locationIssue: "地图没有返回固定车位" }, last: previous, zones: [garage] });
+  let release;
+  p.gps = () => new Promise(resolve => { release = resolve; });
+  const stop = p.run("stop");
+  assert.equal(p.state().active, null);
+  assert.equal(p.state().last.end, end);
+  p.now += 1000;
+  release({ latitude: 40.0001, longitude: -75, horizontalAccuracy: 5 });
+  await stop;
+  assert.equal(p.state().last.place.source, "connection-gps");
+  assert.equal(p.state().last.zone.id, garage.id);
+  assert.equal(p.state().last.locationIssue, undefined);
+  p.now += 300000;
+  p.gps = () => ({ latitude: 40.0001, longitude: -75, horizontalAccuracy: 5 });
+  await p.run("start");
+  assert.equal(p.state().active.start, start);
+  assert.equal(p.state().active.note, "B2");
+  assert.deepEqual(p.state().last, previous);
+});
+
+test("a late connection fix cannot alter a new parking session", async () => {
+  const p = phone();
+  p.seed({ active: { id: "old", start: p.now - 3600000, place: null }, last: null });
+  let release;
+  p.gps = () => new Promise(resolve => { release = resolve; });
+  const stop = p.run("stop");
+  await p.run(["start", "maps://?ll=41,-75"]);
+  const saved = p.state();
+  release({ latitude: 40, longitude: -75, horizontalAccuracy: 5 });
+  await stop;
+  assert.deepEqual(p.state(), saved);
+});
+
+test("a household with multiple cars only backfills on a vehicle-specific connection", async () => {
+  const p = phone(), start = p.now - 86400000;
+  const active = { id: "home", start, place: null };
+  const second = { id: "two", name: "白车", active: { ...active, id: "away" }, last: null };
+  p.seed({ active, last: null, cars: [second] });
+  let fixes = 0;
+  p.gps = () => { fixes++; return { latitude: 40, longitude: -75, horizontalAccuracy: 5 }; };
+  await p.run("stop");
+  assert.equal(fixes, 0);
+  assert.equal(p.state().last.place, null);
+  await p.run({ command: "stop", vehicle: "白车" });
+  assert.equal(fixes, 1);
+  assert.equal(p.state().cars[0].last.place.source, "connection-gps");
+  assert.equal(p.state().last.place, null);
+});
+
+test("automatic Maps sync can resolve poor fixes and pending choices while rejecting the previous parking date", async () => {
+  for (const pending of [{ place: { lat: 40.5, lon: -75, accuracy: 300, source: "disconnect-gps" } },
+    { place: null, mapCandidates: [{ lat: 40, lon: -75 }, { lat: 41, lon: -75 }] }]) {
+    const p = phone(), start = p.now - 3600000;
+    const last = { id: "old", start: start - 3600000, end: start - 1000 };
+    const zone = { id: "monthly", lat: 40, lon: -75, type: "包月", name: "月租" };
+    p.seed({ active: { id: "current", start, note: "B2", ...pending }, last, zones: [zone] });
+    await p.run("sync\n41\n-75\n" + new Date(last.start).toISOString());
+    assert.deepEqual(p.state().active.place, pending.place);
+    await p.run("sync\n40.0001\n-75\n" + new Date(start).toISOString());
+    assert.equal(p.state().active.zone.id, zone.id);
+    assert.equal(p.state().active.start, start);
+    assert.equal(p.state().active.note, "B2");
+  }
+});
+
+test("distant Maps candidates cannot displace a credible disconnect fix", async () => {
+  const p = phone();
+  p.gps = () => ({ latitude: 40, longitude: -75, horizontalAccuracy: 8 });
+  await p.run(["start", ["maps://?ll=41,-75", "maps://?ll=42,-75"]]);
+  assert.equal(p.state().active.place.source, "disconnect-gps");
+  await p.run(["start", "maps://?ll=41,-75"]);
+  assert.equal(p.state().active.place.lat, 40);
+  assert.equal(p.state().active.mapCandidates[0].lat, 41);
 });
 
 test("a second Maps step uses the original disconnect fix and repeated lists preserve the chosen destination", async () => {

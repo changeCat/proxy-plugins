@@ -44,6 +44,14 @@ function readState() {
       throw Error("无法读取停车记录");
     }
   }
+  // An older session can have reliable coordinates from before the garage was saved.
+  // Derive the match on reads, including widget refreshes. No location request is needed.
+  const active = state.active;
+  if (active?.place && !active.zone) {
+    const accuracy = visitAccuracy(active.place);
+    const zone = matchZone(state.zones, { ...gpsPoint(active.place), accuracy });
+    if (zone) active.zone = zone;
+  }
   return state;
 }
 
@@ -170,6 +178,7 @@ function summary(state) {
     s.end != null ? "结束 " + dateText(s.end) : "", s.note,
     (!s.zone?.type && s.zone?.name) || s.place?.name || (s.place ? "已保存停车坐标" : s.locationIssue || "未取得停车位置"),
     s.place?.source === "disconnect-gps" ? "车位来源：断开时的手机定位" : "",
+    s.place?.source === "connection-gps" ? "车位来源：回到车内连接时的定位" : "",
     state.active && s.mapCandidates?.length > 1 ? "收到 " + s.mapCandidates.length + " 个地图车位，可在「更正停车位置」中选择。" : "",
     Number.isFinite(s.place?.accuracy) ? "系统估计定位精度约 " + Math.ceil(s.place.accuracy) + " 米" : ""].filter(Boolean).join("\n");
 }
@@ -225,8 +234,8 @@ function updatePlace(id, place, issue) {
   return true;
 }
 
-async function samplePlace() {
-  const deadline = Date.now() + (config.runsInApp ? 30000 : 7000);
+async function samplePlace(budget = config.runsInApp ? 30000 : 7000) {
+  const deadline = Date.now() + budget;
   let best, issue;
   try {
     Location.setAccuracyToBest();
@@ -340,15 +349,20 @@ async function start(auto, locations, parkedAt) {
       place = needsPin ? nearestPin(pins, active.place) : null;
       if (!place) pins.sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
       active.mapCandidates = pins;
-      if (place) applyMapPin(latest, place);
-      else if (!active.place) active.locationIssue = "请选择本次地图车位";
+      if (place) applyParkingPlace(active, latest.zones, place);
+      else if (!active.place) active.locationIssue = "有多个地图车位，等待确认停车位置";
       save(latest);
       return summary(latest);
     }
     const previousPlaceMatches = !active.place || sameParkingPlace(latest, place);
     if (place && needsPin) {
-      applyMapPin(latest, place);
-      delete active.mapCandidates;
+      if (active.place?.source === "disconnect-gps" && visitAccuracy(active.place) <= zoneRadius && !previousPlaceMatches) {
+        // Maps can still be showing the previous trip immediately after disconnect.
+        active.mapCandidates = pins;
+      } else {
+        applyParkingPlace(active, latest.zones, place);
+        delete active.mapCandidates;
+      }
       save(latest);
     }
     if (parkedAt == null || active.timeFromMaps) return summary(latest);
@@ -379,7 +393,11 @@ async function start(auto, locations, parkedAt) {
   } else {
     const pins = await parkingPins(locations, state.vehicleName || "自家车");
     let place = pins[0];
-    if (pins.length > 1) place = nearestPin(pins, (await samplePlace()).place);
+    if (pins.length > 1) {
+      const fix = (await samplePlace()).place;
+      place = nearestPin(pins, fix);
+      if (!place && visitAccuracy(fix) <= zoneRadius) place = { ...fix, source: "disconnect-gps" };
+    }
     const latest = readState();
     if (visit && restoreAfterVisit(latest, s.id, visit, place)) {
       if (pins.length > 1) {
@@ -403,8 +421,8 @@ async function start(auto, locations, parkedAt) {
           latest.active.start = time;
           latest.active.timeFromMaps = true;
         }
-        applyMapPin(latest, place);
-      } else if (pins.length) latest.active.locationIssue = "无法判断最近车位，请在「更正停车位置」中选择";
+        applyParkingPlace(latest.active, latest.zones, place);
+      } else if (pins.length) latest.active.locationIssue = "有多个地图车位，等待确认停车位置";
       save(latest);
       if (!pins.length) await locate(s.id, visit, "disconnect-gps");
     }
@@ -412,19 +430,40 @@ async function start(auto, locations, parkedAt) {
   return (dateIssue ? "本次按开始记录的时间计时。" + dateIssue + "\n" : "") + summary(readState());
 }
 
-function stop(auto) {
+async function stop(auto, namedVehicle = false) {
   const state = readState();
   if (!state.active) return summary(state);
   const s = state.active;
   delete s.pendingMapTime;
   const end = Math.max(s.start, Date.now());
   const brief = auto && s.auto && end - s.start < shortDisconnect;
+  const previousLast = state.last;
   state.recentConnection = auto && visitAccuracy(s.place) <= visitRadius
-    ? { at: end, parking: s, previousLast: state.last } : undefined;
+    ? { at: end, parking: s, previousLast } : undefined;
   if (!brief) state.last = { ...s, end };
   state.active = null;
   save(state);
-  return brief ? "已忽略不足 60 秒的 CarPlay 断连" : summary(state);
+  if (brief) return "已忽略不足 60 秒的 CarPlay 断连";
+  if (!auto || !needsParkingFix(s) || (!namedVehicle && readGarage().cars?.length)) return summary(state);
+
+  // The driver is back at the car. Close the timer before requesting the fix,
+  // so GPS latency or a subsequent disconnect cannot move the checkout time.
+  const fixBudget = 2500;
+  const { place } = await samplePlace(fixBudget);
+  const latest = readState();
+  const last = latest.last;
+  if (latest.active || latest.ownedId !== state.ownedId || latest.rentalMode !== state.rentalMode ||
+      last?.id !== s.id || last.end !== end || !needsParkingFix(last) ||
+      Date.now() - end > fixBudget || !Number.isFinite(place?.accuracy) || !canMarkPlace(place)) return summary(latest);
+  const candidate = last.mapCandidates?.length ? nearestPin(last.mapCandidates, place) : null;
+  applyParkingPlace(last, latest.zones, candidate || { ...place, source: "connection-gps" });
+  if (visitAccuracy(last.place) <= visitRadius) {
+    const parking = { ...last };
+    delete parking.end;
+    latest.recentConnection = { at: end, parking, previousLast };
+  }
+  save(latest);
+  return summary(latest);
 }
 
 // Approximate WGS-84 -> GCJ-02 for mainland map links and legacy pin recovery.
@@ -498,26 +537,35 @@ function parkingLinks(state) {
   return { pin: mapURL(session, true), walk: mapURL(session) };
 }
 
-// A widget cannot launch Shortcuts while rendering. Its tap can run the
-// foreground script for the specific session that was visible when rendered.
+function needsParkingFix(session) {
+  if (!session || session.zone) return false;
+  const place = session.place;
+  if (!place) return true;
+  if (place.source === "shared-pin" || place.pinURL) return false;
+  return place.accuracy > zoneRadius || (place.source === "disconnect-gps" && place.accuracy == null);
+}
+
+// A widget can launch the foreground shortcut for the displayed session on tap.
 function needsMapMarker(state) {
-  return state.active && !state.active.place && !state.active.zone &&
-    !state.active.mapCandidates?.length;
+  return state.active && !state.active.place && !state.active.zone && !state.active.mapCandidates?.length;
 }
 
 async function associateMapMarker(target, text) {
-  if (!needsMapMarker(target)) return "当前没有需要补车位的停车记录";
+  if (!needsParkingFix(target.active)) return "当前没有需要补车位的停车记录";
   let place;
   const lines = typeof text === "string" ? text.trim().split(/\r?\n/) : [];
-  if (lines.length === 2) {
+  if (lines.length === 2 || lines.length === 3) {
     const [latitude, longitude] = lines.map(line => line.trim().replace(",", "."));
     [place] = await parkingPins({ latitude, longitude }, target.vehicleName);
   }
   const current = readState();
   if (current.active?.id !== target.active.id || current.ownedId !== target.ownedId ||
-      current.rentalMode !== target.rentalMode || !needsMapMarker(current)) return "停车记录已更新";
+      current.rentalMode !== target.rentalMode || !needsParkingFix(current.active)) return "停车记录已更新";
   if (!place) return "未读到地图停车标记";
-  applyMapPin(current, place);
+  if (lines.length === 3 && parkedTime(lines[2], current.last?.end, Date.now()).time == null) {
+    return "地图标记的日期无效或属于上次停车，等待新的标记";
+  }
+  applyParkingPlace(current.active, current.zones, place);
   save(current);
   return current.active.zone ? "已关联" + current.active.zone.name : "已补上地图停车位置";
 }
@@ -652,7 +700,7 @@ function widget(state, error) {
       marker.tintColor = accent;
       place.addSpacer(3);
     }
-    const placeLabel = syncMarker ? "点此关联地图停车标记" :
+    const placeLabel = syncMarker ? "等待补全停车位置" :
       [savedParkingZone(state)?.name || s.zone?.name, s.note].filter(Boolean).join(" · ") || s.place?.name || (s.place ? "查看停车位置" : s.locationIssue || "未取得位置");
     label(place, placeLabel, small ? 10 : 12, ink);
     place.addSpacer();
@@ -854,16 +902,17 @@ async function parkingPins(locations, vehicleName) {
 }
 
 function nearestPin(pins, reference) {
-  if (!canMarkPlace(reference)) return null;
+  const accuracy = visitAccuracy(reference);
+  if (accuracy > zoneRadius) return null;
   for (const pin of pins) pin.distance = distanceMetres(reference, gpsPoint(pin));
   pins.sort((a, b) => a.distance - b.distance);
-  return pins[0];
+  return pins[0].distance + accuracy <= zoneRadius ? pins[0] : null;
 }
 
-function applyMapPin(state, place) {
-  state.active.place = place;
-  state.active.zone = matchZone(state.zones, { ...gpsPoint(place), accuracy: 0 });
-  delete state.active.locationIssue;
+function applyParkingPlace(session, zones, place) {
+  session.place = place;
+  session.zone = matchZone(zones, { ...gpsPoint(place), accuracy: visitAccuracy(place) });
+  delete session.locationIssue;
 }
 
 async function importPin(input, coordinateSource, parkedAt) {
@@ -961,7 +1010,7 @@ async function correctParking(target) {
   if (selected && !zone) return;
   const s = state.active || { id: UUID.string(), start: Date.now(), auto: false, note: "" };
   state.active = s;
-  applyMapPin(state, zone ? { ...zone, source: "shared-pin" } : place);
+  applyParkingPlace(s, state.zones, zone ? { ...zone, source: "shared-pin" } : place);
   if (zone) s.zone = zone;
   save(state);
 }
@@ -1034,7 +1083,7 @@ async function menu(state) {
       save(current);
     });
     option("结束本次停车", () => {
-      if (readState().active?.id === s.id) stop(false);
+      if (readState().active?.id === s.id) return stop(false);
     });
   } else {
     option("用手机当前位置开始停车", () => start(false));
@@ -1097,7 +1146,7 @@ async function main() {
         }
         switchVehicle(garage, false, car.id);
       }
-      Script.setShortcutOutput(input.command === "stop" ? stop(true) :
+      Script.setShortcutOutput(input.command === "stop" ? await stop(true, input.vehicle !== undefined) :
         await start(true, input.locations, input.parkedAt));
       return;
     }
