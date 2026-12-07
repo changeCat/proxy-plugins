@@ -367,7 +367,7 @@ test("recording a parked car from a known garage preserves the last trip and sta
   assert.equal(p.state().active.zone.id, zone.id);
 });
 
-test("the CarPlay start command with a Maps URL records the car automatically and does not use office GPS", async () => {
+test("a fixed Maps URL skips GPS and a dynamic parked-car link falls back to the disconnect fix", async () => {
   const p = phone();
   const home = { id: "home", name: "家里车库", type: "免费", lat: 40, lon: -75, coordinateSource: "shortcut" };
   p.seed({ active: null, last: null, zones: [home] });
@@ -377,11 +377,89 @@ test("the CarPlay start command with a Maps URL records the car automatically an
   assert.equal(p.state().active.zone.id, home.id);
   await p.run(null, ["找车"]);
   assert.equal(new URL(p.maps[0]).searchParams.get("daddr"), "40,-75");
+  assert.equal(fixes, 0);
   await p.run("manual-stop");
   await p.run(["start", "https://maps.apple.com/place?place-id=parked-car"]);
+  assert.equal(p.state().active.place.lat, 45);
+  assert.equal(p.state().active.place.source, "disconnect-gps");
+  assert.equal(fixes, 1);
+});
+
+test("multiple Maps pins use distance at disconnect and either pin stays selectable after walking away", async () => {
+  const p = phone();
+  const garage = { id: "garage", name: "车库", lat: 40.0002, lon: -75 };
+  p.seed({ active: null, last: null, zones: [garage] });
+  let fixes = 0;
+  p.gps = () => { fixes++; return { latitude: 40, longitude: -75, horizontalAccuracy: 5 }; };
+  const near = { latitude: "40", longitude: -75, name: "北门" };
+  const far = { latitude: 40.0005, longitude: -75, name: "南门" };
+  const output = await p.run({ command: "start", locations: [far, "maps://?place-id=parked-car", near, near] });
+  assert.match(output.output, /2 个地图车位/);
+  assert.deepEqual(p.state().active.mapCandidates.map(pin => pin.name), ["北门", "南门"]);
+  assert.equal(new URL((await p.run()).widget.url).searchParams.get("daddr"), "40,-75");
+  const start = p.state().active.start;
+  await p.run(null, ["填写楼层或车位号", "保存"], "B2");
+  await p.run(null, ["更正停车位置", "取消"]);
+  assert.equal(p.state().active.place.name, "北门");
+  await p.run(null, ["更正停车位置", "地图车位 · 南门 · 56 米"]);
+  assert.equal(new URL((await p.run()).widget.url).searchParams.get("daddr"), "40.0005,-75");
+  assert.equal(p.state().active.note, "B2");
+  assert.equal(p.state().active.start, start);
+  assert.equal(fixes, 1);
+});
+
+test("offline GPS leaves several candidates for selection and old empty records can receive a single fix", async () => {
+  const p = phone();
+  p.gps = () => { throw Error("denied"); };
+  await p.run(["start", "maps://?ll=40,-75", "maps://?ll=41,-75"]);
   assert.equal(p.state().active.place, null);
-  assert.match(p.state().active.locationIssue, /没有返回固定车位/);
-  assert.equal(fixes, 0);
+  await p.run(null, ["更正停车位置", "地图车位 · 41.00000, -75.00000"]);
+  assert.equal(p.state().active.place.lat, 41);
+  const old = { id: "old", start: p.now - 86400000, note: "B2", place: null, locationIssue: "地图没有返回固定车位，可更正停车位置" };
+  p.seed({ active: old, last: null });
+  await p.run(["start", { latitude: "31.2", longitude: "121.4" }]);
+  assert.equal(p.state().active.start, old.start);
+  assert.equal(p.state().active.note, old.note);
+  assert.equal(p.state().active.place.coordinateSource, "gps");
+  assert.equal(p.state().active.locationIssue, undefined);
+});
+
+test("a second Maps step uses the original disconnect fix and repeated lists preserve the chosen destination", async () => {
+  const p = phone();
+  const near = { id: "near", lat: 40, lon: -75, name: "近车库" };
+  const far = { id: "far", lat: 40.0006, lon: -75, name: "远车库" };
+  p.seed({ active: null, last: null, zones: [far, near] });
+  let fixes = 0;
+  p.gps = () => { fixes++; return { latitude: 40, longitude: -75, horizontalAccuracy: 8 }; };
+  await p.run("start");
+  assert.equal(p.state().active.zone.id, "near");
+  const input = ["start", ["maps://?ll=40.0006,-75", "maps://?ll=40,-75"]];
+  await p.run(input);
+  const candidates = p.state().active.mapCandidates;
+  assert.equal(candidates[0].lat, 40);
+  await p.run(null, ["更正停车位置", "地图车位 · 40.00060, -75.00000 · 67 米"]);
+  await p.run(input);
+  assert.equal(p.state().active.place.lat, 40.0006);
+  assert.deepEqual(p.state().active.mapCandidates, candidates);
+  assert.equal(fixes, 1);
+});
+
+test("vehicle-specific connection closes the named car and the disconnect prefers pins labelled for it", async () => {
+  const p = phone();
+  const active = { id: "home", start: p.now - 86400000, place: null };
+  p.seed({ active, last: null, cars: [{ id: "two", name: "白车", active: { ...active, id: "away" }, last: null }] });
+  await p.run(JSON.stringify({ command: "stop", vehicle: "白车" }));
+  assert.deepEqual(p.state().active, active);
+  assert.equal(p.state().ownedId, "two");
+  assert.equal(p.state().cars[0].last.id, "away");
+  await p.run({ command: "start", locations: [
+    { latitude: 31, longitude: 121, vehicle: "自家车" }, "maps://?ll=32,121",
+    { latitude: 40, longitude: -75, vehicle: "白车" }
+  ] });
+  assert.equal(p.state().cars[0].active.place.lat, 40);
+  const saved = p.state();
+  assert.match((await p.run({ command: "stop", vehicle: "白" })).output, /没有找到/);
+  assert.deepEqual(p.state(), saved);
 });
 
 test("the active parking menu offers relevant actions directly and omits GPS retry for a known location", async () => {

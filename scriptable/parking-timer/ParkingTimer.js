@@ -169,6 +169,8 @@ function summary(state) {
   return [state.vehicleName, s.zone?.type ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
     s.end != null ? "结束 " + dateText(s.end) : "", s.note,
     (!s.zone?.type && s.zone?.name) || s.place?.name || (s.place ? "已保存停车坐标" : s.locationIssue || "未取得停车位置"),
+    s.place?.source === "disconnect-gps" ? "车位来源：断开时的手机定位" : "",
+    state.active && s.mapCandidates?.length > 1 ? "收到 " + s.mapCandidates.length + " 个地图车位，可在「更正停车位置」中选择。" : "",
     Number.isFinite(s.place?.accuracy) ? "系统估计定位精度约 " + Math.ceil(s.place.accuracy) + " 米" : ""].filter(Boolean).join("\n");
 }
 
@@ -177,19 +179,23 @@ function canMarkPlace(place) {
     (place.accuracy == null || (place.accuracy >= 0 && place.accuracy <= zoneRadius));
 }
 
+function distanceMetres(a, b) {
+  const rad = Math.PI / 180;
+  const h = Math.sin((a.lat - b.lat) * rad / 2) ** 2 +
+    Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin((a.lon - b.lon) * rad / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(Math.min(1, h)));
+}
+
 function matchZone(zones, place, radius = zoneRadius) {
   if (!Number.isFinite(place?.accuracy) || place.accuracy < 0 || place.accuracy > zoneRadius) return null;
-  const rad = Math.PI / 180;
   let match = null;
+  let nearest = Infinity;
   for (const zone of zones || []) {
-    // Local tangent-plane distance is sufficient at parking-lot scale.
-    const point = gpsPoint(zone);
-    const north = (place.lat - point.lat) * rad;
-    const east = ((place.lon - point.lon + 540) % 360 - 180) * rad * Math.cos(place.lat * rad);
-    const metres = Math.hypot(north, east) * 6371000;
-    if (metres + place.accuracy > radius) continue;
-    if (match) return null;
-    match = zone;
+    const metres = distanceMetres(place, gpsPoint(zone));
+    if (metres + place.accuracy <= radius && metres < nearest) {
+      match = zone;
+      nearest = metres;
+    }
   }
   return match;
 }
@@ -245,8 +251,9 @@ async function samplePlace() {
   return { place: best, issue };
 }
 
-async function locate(id, visit) {
+async function locate(id, visit, source) {
   const { place, issue } = await samplePlace();
+  if (place && source) place.source = source;
   if (visit && restoreAfterVisit(readState(), id, visit, place)) return;
   if (!place) { updatePlace(id, null, issue); return issue; }
   if (!updatePlace(id, place)) return;
@@ -313,19 +320,43 @@ function restoreAfterVisit(state, id, visit, place) {
   return true;
 }
 
-async function start(auto, parkedLink, parkedAt) {
+async function start(auto, locations, parkedAt) {
   const state = readState();
   if (state.active) {
-    if (parkedAt == null || state.active.timeFromMaps) return summary(state);
-    const { time, overlap, issue } = parkedTime(parkedAt, state.last?.end, Date.now());
-    if (issue && overlap == null) return "已保留原时间。" + issue + "\n" + summary(state);
-    const place = await sharedPin(parkedLink, "shortcut");
+    if (locations == null) return summary(state);
+    const pins = await parkingPins(locations, state.vehicleName || "自家车");
     const latest = readState();
     const active = latest.active;
-    if (active?.id !== state.active.id || active.timeFromMaps) return summary(latest);
-    const samePlace = sameParkingPlace(latest, place);
+    if (active?.id !== state.active.id) return summary(latest);
+    let place = pins.length === 1 ? pins[0] : null;
+    const needsPin = !active.place || active.place.source === "disconnect-gps";
+    if (pins.length > 1) {
+      // On a repeated automation keep the original disconnect distances and the user's choice.
+      const previous = active.mapCandidates || [];
+      for (const pin of pins) {
+        const known = previous.find(old => samePoint(gpsPoint(old), gpsPoint(pin)));
+        if (Number.isFinite(known?.distance)) pin.distance = known.distance;
+      }
+      place = needsPin ? nearestPin(pins, active.place) : null;
+      if (!place) pins.sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
+      active.mapCandidates = pins;
+      if (place) applyMapPin(latest, place);
+      else if (!active.place) active.locationIssue = "请选择本次地图车位";
+      save(latest);
+      return summary(latest);
+    }
+    const previousPlaceMatches = !active.place || sameParkingPlace(latest, place);
+    if (place && needsPin) {
+      applyMapPin(latest, place);
+      delete active.mapCandidates;
+      save(latest);
+    }
+    if (parkedAt == null || active.timeFromMaps) return summary(latest);
+    const { time, overlap, issue } = parkedTime(parkedAt, latest.last?.end, Date.now());
+    if (issue && overlap == null) return "已保留原时间。" + issue + "\n" + summary(latest);
+    const samePlace = previousPlaceMatches && sameParkingPlace(latest, place);
     if (!samePlace || overlap != null) {
-      const reason = samePlace ? issue : "无法确认是同一车位，当前车位和时间已保留。";
+      const reason = samePlace ? issue : "无法确认地图日期属于本次停车，已保留当前停入时间。";
       const message = offerMapTime(active, overlap ?? time, reason);
       save(latest);
       return message + "\n" + summary(latest);
@@ -343,13 +374,25 @@ async function start(auto, parkedLink, parkedAt) {
   state.active = s;
   save(state);
   let dateIssue;
-  if (parkedLink === undefined) {
-    await locate(s.id, visit);
+  if (locations === undefined) {
+    await locate(s.id, visit, auto ? "disconnect-gps" : undefined);
   } else {
-    const place = await sharedPin(parkedLink, "shortcut");
+    const pins = await parkingPins(locations, state.vehicleName || "自家车");
+    let place = pins[0];
+    if (pins.length > 1) place = nearestPin(pins, (await samplePlace()).place);
     const latest = readState();
-    if (visit && restoreAfterVisit(latest, s.id, visit, place)) return summary(latest);
+    if (visit && restoreAfterVisit(latest, s.id, visit, place)) {
+      if (pins.length > 1) {
+        latest.active.mapCandidates = pins;
+        save(latest);
+      }
+      return summary(latest);
+    }
     if (latest.active?.id === s.id && !latest.active.place) {
+      if (pins.length > 1) {
+        latest.active.mapCandidates = pins;
+        parkedAt = undefined; // A single timestamp cannot identify one of several cars.
+      }
       const { time, overlap, issue } = parkedTime(parkedAt, latest.last?.end, s.start);
       if (parkedAt != null) dateIssue = issue;
       if (overlap != null || (!place && time != null)) {
@@ -360,11 +403,10 @@ async function start(auto, parkedLink, parkedAt) {
           latest.active.start = time;
           latest.active.timeFromMaps = true;
         }
-        latest.active.place = place;
-        latest.active.zone = latest.zones?.find(zone => samePoint(gpsPoint(zone), gpsPoint(place))) ||
-          matchZone(latest.zones, { ...gpsPoint(place), accuracy: 0 });
-      } else latest.active.locationIssue = "地图没有返回固定车位，可更正停车位置";
+        applyMapPin(latest, place);
+      } else if (pins.length) latest.active.locationIssue = "无法判断最近车位，请在「更正停车位置」中选择";
       save(latest);
+      if (!pins.length) await locate(s.id, visit, "disconnect-gps");
     }
   }
   return (dateIssue ? "本次按开始记录的时间计时。" + dateIssue + "\n" : "") + summary(readState());
@@ -450,7 +492,9 @@ function savedParkingZone(state) {
 function parkingLinks(state) {
   const session = state.active || state.last;
   const saved = savedParkingZone(state);
-  if (saved) return { pin: mapURL({ place: saved }, true, "w", saved.name), walk: mapURL({ place: saved }) };
+  const isCandidate = session?.mapCandidates?.some(pin => samePoint(pin, session.place) &&
+    pin.coordinateSource === session.place.coordinateSource);
+  if (saved && !isCandidate) return { pin: mapURL({ place: saved }, true, "w", saved.name), walk: mapURL({ place: saved }) };
   return { pin: mapURL(session, true), walk: mapURL(session) };
 }
 
@@ -724,7 +768,7 @@ async function sharedPin(input, coordinateSource) {
     try { params.set(field.slice(0, index), decodeURIComponent(field.slice(index + 1).replace(/\+/g, " "))); }
     catch (_) { return null; }
   }
-  if (params.has("saddr") || params.has("daddr")) return null;
+  if (params.has("saddr") || params.has("daddr") || params.get("place-id") === "parked-car") return null;
   const coordinates = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/;
   // When q specifies coordinates, ll may only describe the map's viewport.
   const value = params.get("coordinate") || (coordinates.test(params.get("q")) ? params.get("q") : params.get("ll"));
@@ -733,6 +777,46 @@ async function sharedPin(input, coordinateSource) {
   const point = { lat: Number(pair[1]), lon: Number(pair[2]) };
   const raw = coordinateSource === "shortcut" ? point : fromMapPoint(point);
   return { ...raw, source: "shared-pin", coordinateSource };
+}
+
+// Coordinates from a Shortcuts Location are GPS coordinates. A Maps URL retains
+// its original map coordinates so mainland links round-trip without a second offset.
+async function parkingPins(locations, vehicleName) {
+  const inputs = Array.isArray(locations) ? locations : [locations];
+  const pins = [];
+  const number = value => typeof value === "number" || (typeof value === "string" && value.trim())
+    ? Number(value) : NaN;
+  for (const item of inputs) {
+    if (item?.vehicle && item.vehicle !== vehicleName) continue;
+    let place;
+    const lat = number(item?.latitude), lon = number(item?.longitude);
+    if (Number.isFinite(lat) && Math.abs(lat) <= 90 && Number.isFinite(lon) && Math.abs(lon) <= 180) {
+      place = { lat, lon, source: "shared-pin", coordinateSource: "gps" };
+    } else {
+      const url = typeof item === "string" ? item : item?.url || item?.URL;
+      if (typeof url === "string") place = await sharedPin(url, "shortcut");
+    }
+    if (!place) continue;
+    if (item?.vehicle) place.vehicle = item.vehicle;
+    if (typeof item?.name === "string") place.name = item.name.trim().slice(0, 60);
+    pins.push(place);
+  }
+  const identified = pins.filter(pin => pin.vehicle);
+  const eligible = identified.length ? identified : pins;
+  return eligible.filter((pin, i) => !eligible.slice(0, i).some(other => samePoint(gpsPoint(other), gpsPoint(pin))));
+}
+
+function nearestPin(pins, reference) {
+  if (!canMarkPlace(reference)) return null;
+  for (const pin of pins) pin.distance = distanceMetres(reference, gpsPoint(pin));
+  pins.sort((a, b) => a.distance - b.distance);
+  return pins[0];
+}
+
+function applyMapPin(state, place) {
+  state.active.place = place;
+  state.active.zone = matchZone(state.zones, { ...gpsPoint(place), accuracy: 0 });
+  delete state.active.locationIssue;
 }
 
 async function importPin(input, coordinateSource, parkedAt) {
@@ -785,15 +869,27 @@ async function correctParking(target) {
   const form = new Alert();
   form.title = "车停在哪里？";
   form.message = target.active ? "选择实际停车地点，保留原停入时间。" : "选择实际停车地点，从现在开始记录本次停车。";
+  const candidates = target.active?.mapCandidates || [];
+  for (const pin of candidates) {
+    const coords = pin.lat.toFixed(5) + ", " + pin.lon.toFixed(5);
+    const uniqueName = pin.name && !candidates.some(other => other !== pin && other.name === pin.name);
+    const name = uniqueName ? pin.name : [pin.name, coords].filter(Boolean).join(" · ");
+    const distance = Number.isFinite(pin.distance) ? " · " + Math.round(pin.distance) + " 米" : "";
+    form.addAction("地图车位 · " + name + distance);
+  }
   const zones = (target.zones || []).filter(zone => mapURL({ place: zone }, true));
+  if (canMarkPlace(target.active?.place)) {
+    const reference = gpsPoint(target.active.place);
+    zones.sort((a, b) => distanceMetres(reference, gpsPoint(a)) - distanceMetres(reference, gpsPoint(b)));
+  }
   for (const zone of zones) form.addAction(zone.name);
   form.addAction("粘贴苹果地图地点链接");
   form.addCancelAction("取消");
   const index = await form.presentSheet();
   if (index < 0) return;
-  const selected = zones[index];
-  let place;
-  if (!selected) {
+  const selected = zones[index - candidates.length];
+  let place = candidates[index];
+  if (!selected && !place) {
     const input = new Alert();
     input.title = "粘贴实际车位";
     input.message = "在苹果地图分享车库或大头针，复制链接后粘贴到这里。";
@@ -817,10 +913,9 @@ async function correctParking(target) {
   const zone = selected ? state.zones?.find(z => z.id === selected.id) : null;
   if (selected && !zone) return;
   const s = state.active || { id: UUID.string(), start: Date.now(), auto: false, note: "" };
-  s.place = zone ? { ...zone, source: "shared-pin" } : place;
-  s.zone = zone || null;
-  delete s.locationIssue;
   state.active = s;
+  applyMapPin(state, zone ? { ...zone, source: "shared-pin" } : place);
+  if (zone) s.zone = zone;
   save(state);
 }
 
@@ -832,6 +927,7 @@ async function menu(state) {
   const savedZone = savedParkingZone(state);
   const where = savedZone?.name || s?.zone?.name || s?.place?.name;
   alert.message = state.active ? [where ? "停车地点：" + where : s.place ? "已记录停车位置" : "还没有本次车位",
+    s.mapCandidates?.length > 1 ? "有 " + s.mapCandidates.length + " 个地图车位，可在「更正停车位置」中选择。" : "",
     "停入 " + dateText(s.start), s.note].filter(Boolean).join("\n") : "当前没有进行中的停车";
   function option(name, run) { alert.addAction(name); actions.push(run); }
   const pending = state.active?.pendingMapTime;
@@ -934,8 +1030,22 @@ async function main() {
     const typed = [...(args.urls || []), ...(param != null ? args.plainTexts || [] : [])];
     let input = param ?? args.plainTexts;
     if (Array.isArray(input) && input.length === 1) input = input[0];
-    if (typeof input === "string" && input.trimStart().startsWith("[")) {
+    if (typeof input === "string" && /^[\[{]/.test(input.trimStart())) {
       try { input = JSON.parse(input); } catch (_) { /* Keep handling plain text inputs. */ }
+    }
+    if (input && ["start", "stop"].includes(input.command)) {
+      if (input.vehicle !== undefined) {
+        const garage = readGarage();
+        const car = ownedCars(garage).find(car => car.name === input.vehicle);
+        if (!car) {
+          Script.setShortcutOutput("没有找到这辆自家车，请核对自动化中的 vehicle 与「管理自家车辆」中的名称。");
+          return;
+        }
+        switchVehicle(garage, false, car.id);
+      }
+      Script.setShortcutOutput(input.command === "stop" ? stop(true) :
+        await start(true, input.locations, input.parkedAt));
+      return;
     }
     const values = Array.isArray(input) ? input : input == null ? [] : [input];
     const texts = [...values, ...typed].map(v => typeof v === "string" ? v : v?.url || v?.URL)
@@ -944,7 +1054,16 @@ async function main() {
     const first = texts[0]?.trim() || "";
     if ((/^start$/i.test(first) && (values.length > 1 || texts.length > 1)) ||
         (/^start\s+/i.test(first) && link)) {
-      Script.setShortcutOutput(await start(true, link || "", values[2]));
+      // The original list reserves the third item for the Maps parking date.
+      // Also accept multiple links, native URL items and a nested candidate list.
+      const items = [...values.slice(1), ...typed];
+      let parkedAt;
+      if (typeof values[2] === "string" && !mapLink(values[2])) {
+        parkedAt = values[2];
+        items.splice(1, 1);
+      }
+      if (/^start\s+/i.test(first)) items.unshift(first);
+      Script.setShortcutOutput(await start(true, items.flat(), parkedAt));
       return;
     }
     if (param == null && !link && values.length === 1 && /^(?:start|stop|status|manual-start|manual-stop)$/i.test(first)) {
