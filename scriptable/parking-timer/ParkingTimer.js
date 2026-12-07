@@ -498,6 +498,47 @@ function parkingLinks(state) {
   return { pin: mapURL(session, true), walk: mapURL(session) };
 }
 
+// A widget cannot launch Shortcuts while rendering. Its tap can run the
+// foreground script for the specific session that was visible when rendered.
+function needsMapMarker(state) {
+  return state.active && !state.active.place && !state.active.zone &&
+    !state.active.mapCandidates?.length;
+}
+
+async function associateMapMarker(target, text) {
+  if (!needsMapMarker(target)) return "当前没有需要补车位的停车记录";
+  let place;
+  const lines = typeof text === "string" ? text.trim().split(/\r?\n/) : [];
+  if (lines.length === 2) {
+    const [latitude, longitude] = lines.map(line => line.trim().replace(",", "."));
+    [place] = await parkingPins({ latitude, longitude }, target.vehicleName);
+  }
+  const current = readState();
+  if (current.active?.id !== target.active.id || current.ownedId !== target.ownedId ||
+      current.rentalMode !== target.rentalMode || !needsMapMarker(current)) return "停车记录已更新";
+  if (!place) return "未读到地图停车标记";
+  applyMapPin(current, place);
+  save(current);
+  return current.active.zone ? "已关联" + current.active.zone.name : "已补上地图停车位置";
+}
+
+async function syncMapMarker(target) {
+  const request = new CallbackURL("shortcuts://x-callback-url/run-shortcut");
+  request.addParameter("name", "读取地图停车标记");
+  let result;
+  try { result = (await request.open())?.result; }
+  catch (_) { /* Cancellation, missing shortcut or Maps permission. */ }
+  const message = await associateMapMarker(target, result);
+  if (message === "停车记录已更新") return;
+  const notice = new Alert();
+  notice.title = message;
+  if (message === "未读到地图停车标记") {
+    notice.message = "请在快捷指令中创建「读取地图停车标记」：获取停车位置，最后用「文本」分两行输出该位置的纬度和经度。确认苹果地图中有停车标记后，再点组件重试。";
+  }
+  notice.addAction("好");
+  await notice.presentAlert();
+}
+
 function carImage(state) {
   if (state.imageFile && /^parking-car-[\w-]+\.png$/.test(state.imageFile)) {
     const path = fm.joinPath(fm.libraryDirectory(), state.imageFile);
@@ -519,7 +560,10 @@ function widget(state, error) {
   const s = active || state.last;
   const status = active ? "停车中" : s ? "上次停车" : "停车计时";
   const links = active && parkingLinks(state);
-  w.url = links?.walk || links?.pin || URLScheme.forRunningScript();
+  const syncMarker = needsMapMarker(state) && (!s.locationIssue || s.locationIssue.includes("地图"));
+  const scriptURL = URLScheme.forRunningScript();
+  w.url = links?.walk || links?.pin || (syncMarker ?
+    scriptURL + (scriptURL.includes("?") ? "&" : "?") + "syncParking=" + encodeURIComponent(active.id) : scriptURL);
   w.refreshAfterDate = new Date(Date.now() + 5 * 60000);
   function addCar(stack, width, height) {
     const car = stack.addImage(carImage(state));
@@ -608,7 +652,9 @@ function widget(state, error) {
       marker.tintColor = accent;
       place.addSpacer(3);
     }
-    label(place, [savedParkingZone(state)?.name || s.zone?.name, s.note].filter(Boolean).join(" · ") || s.place?.name || (s.place ? "查看停车位置" : s.locationIssue || "未取得位置"), small ? 10 : 12, ink);
+    const placeLabel = syncMarker ? "点此关联地图停车标记" :
+      [savedParkingZone(state)?.name || s.zone?.name, s.note].filter(Boolean).join(" · ") || s.place?.name || (s.place ? "查看停车位置" : s.locationIssue || "未取得位置");
+    label(place, placeLabel, small ? 10 : 12, ink);
     place.addSpacer();
     if (config.widgetFamily === "medium") {
       const links = parkingLinks(state);
@@ -768,7 +814,8 @@ async function sharedPin(input, coordinateSource) {
     try { params.set(field.slice(0, index), decodeURIComponent(field.slice(index + 1).replace(/\+/g, " "))); }
     catch (_) { return null; }
   }
-  if (params.has("saddr") || params.has("daddr") || params.get("place-id") === "parked-car") return null;
+  if (params.has("saddr") || params.has("daddr")) return null;
+  if (params.get("place-id") === "parked-car" && !params.get("coordinate")) return null;
   const coordinates = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/;
   // When q specifies coordinates, ll may only describe the map's viewport.
   const value = params.get("coordinate") || (coordinates.test(params.get("q")) ? params.get("q") : params.get("ll"));
@@ -944,6 +991,7 @@ async function menu(state) {
   }
   const links = parkingLinks(state);
   if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
+  if (needsMapMarker(state)) option("关联地图停车标记", () => syncMapMarker(state));
   option(state.active ? "更正停车位置" : "选择停车地点", () => correctParking(state));
   const visit = state.returnToPlace;
   if (state.active && visit?.id === s.id) option("实际开走又返回，分开计时", () => {
@@ -1026,6 +1074,12 @@ async function menu(state) {
 
 async function main() {
   const param = args.shortcutParameter;
+  if (config.runsInApp && args.queryParameters?.syncParking) {
+    const state = readState();
+    if (state.active?.id === args.queryParameters.syncParking && needsMapMarker(state)) await syncMapMarker(state);
+    Script.setWidget(widget(readState(), false));
+    return;
+  }
   if (!config.runsInWidget) {
     const typed = [...(args.urls || []), ...(param != null ? args.plainTexts || [] : [])];
     let input = param ?? args.plainTexts;
@@ -1048,6 +1102,10 @@ async function main() {
       return;
     }
     const values = Array.isArray(input) ? input : input == null ? [] : [input];
+    if (typeof input === "string" && /^sync\r?\n/.test(input)) {
+      Script.setShortcutOutput(await associateMapMarker(readState(), input.replace(/^sync\r?\n/, "")));
+      return;
+    }
     const texts = [...values, ...typed].map(v => typeof v === "string" ? v : v?.url || v?.URL)
       .filter(v => typeof v === "string");
     const link = texts.map(mapLink).find(Boolean);

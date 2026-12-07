@@ -47,7 +47,12 @@ function phone() {
     }
     class Clock extends Date { static now() { return options.now; } }
     await vm.runInNewContext("(async () => {" + code + "})()", {
-      args: { shortcutParameter: param, ...options.shared }, config: { runsInWidget: param == null && !choices, runsInApp: !!choices && !options.shared, runsInActionExtension: !!options.shared, widgetFamily: family },
+      args: { shortcutParameter: param, queryParameters: options.query, ...options.shared }, config: { runsInWidget: param == null && !choices, runsInApp: !!choices && !options.shared, runsInActionExtension: !!options.shared, widgetFamily: family },
+      CallbackURL: class {
+        constructor(url) { this.url = url; }
+        addParameter(key, value) { this[key] = value; }
+        open() { return options.callback(this.url, this.name); }
+      },
       Request: options.Request,
       Image: { fromData: data => data }, Data: { fromBase64String: value => value },
       Device: { systemVersion: () => options.ios || "26.0" },
@@ -422,6 +427,87 @@ test("offline GPS leaves several candidates for selection and old empty records 
   assert.equal(p.state().active.note, old.note);
   assert.equal(p.state().active.place.coordinateSource, "gps");
   assert.equal(p.state().active.locationIssue, undefined);
+});
+
+test("tapping an old empty record reads the Maps marker and associates the nearest saved garage", async () => {
+  const p = phone(), start = p.now - 3 * 86400000;
+  const active = { id: "old", start, place: null, note: "B2", locationIssue: "地图没有返回固定车位，可更正停车位置" };
+  const zone = { id: "monthly", name: "包月车库", type: "包月", lat: 40, lon: -75 };
+  p.seed({ active, last: null, zones: [{ ...zone, id: "other", lat: 40.0008 }, zone] });
+  let calls = 0, gps = 0;
+  p.gps = () => { gps++; throw Error("away"); };
+  p.callback = (url, name) => {
+    calls++;
+    assert.equal(url, "shortcuts://x-callback-url/run-shortcut");
+    assert.equal(name, "读取地图停车标记");
+    return { result: "40.0001\n-75" };
+  };
+  const widget = await p.run();
+  assert.ok(widget.labels.includes("点此关联地图停车标记"));
+  assert.equal(calls, 0);
+  p.query = Object.fromEntries(new URL(widget.widget.url).searchParams);
+  await p.run(null, ["好"]);
+  assert.deepEqual(p.state().active, { id: "old", start, note: "B2", zone,
+    place: { lat: 40.0001, lon: -75, source: "shared-pin", coordinateSource: "gps" } });
+  assert.equal(new URL((await p.run()).widget.url).searchParams.get("daddr"), "40,-75");
+  await p.run(null, []);
+  assert.equal(calls, 1);
+  assert.equal(gps, 0);
+});
+
+test("missing, distant and late Maps markers cannot assign a garage from its being the only saved place", async () => {
+  const p = phone();
+  const active = { id: "old", start: p.now - 86400000, place: null };
+  p.seed({ active, last: null, zones: [{ id: "monthly", lat: 40, lon: -75, type: "包月" }] });
+  for (const value of ["maps://?place-id=parked-car", "\n-75", "91\n-75", null]) {
+    p.callback = () => { if (value === null) throw Error("cancelled"); return { result: value }; };
+    await p.run(null, ["关联地图停车标记", "好"]);
+    assert.deepEqual(p.state().active, active);
+  }
+  let finish;
+  p.callback = () => new Promise(resolve => { finish = resolve; });
+  p.query = { syncParking: "old" };
+  const pending = p.run(null, []);
+  const next = { ...active, id: "new" };
+  p.seed({ ...p.state(), active: next });
+  finish({ result: "40\n-75" });
+  await pending;
+  assert.deepEqual(p.state().active, next);
+  p.query = { syncParking: "new" };
+  p.callback = () => ({ result: "41\n-75" });
+  await p.run(null, ["好"]);
+  assert.equal(p.state().active.place.lat, 41);
+  assert.equal(p.state().active.zone, null);
+});
+
+test("a Shortcuts automation with the Maps coordinates repairs only an outstanding session", async () => {
+  const p = phone();
+  const input = "sync\n40,0001\n-75";
+  const garage = { id: "monthly", lat: 40, lon: -75, name: "月租车库", type: "包月" };
+  p.seed({ active: null, last: null, zones: [garage] });
+  assert.match((await p.run(input)).output, /没有需要补车位/);
+  assert.equal(p.state().active, null);
+  const start = p.now - 2 * 86400000;
+  p.seed({ ...p.state(), active: { id: "old", start, place: null, note: "B1" } });
+  assert.match((await p.run("sync\n\n")).output, /未读到/);
+  assert.match((await p.run(input)).output, /已关联月租车库/);
+  const saved = p.state().active;
+  assert.equal(saved.zone.type, "包月");
+  assert.equal(saved.start, start);
+  await p.run("sync\n45\n-73");
+  assert.deepEqual(p.state().active, saved);
+});
+
+test("an existing Maps URL automation can use explicit parked-car coordinates to repair an old record", async () => {
+  const p = phone(), start = p.now - 86400000;
+  const zone = { id: "monthly", name: "地库", type: "包月", lat: 40, lon: -75 };
+  p.seed({ active: { id: "old", start, place: null }, last: null, zones: [zone] });
+  const marker = "https://maps.apple.com/place?place-id=parked-car&ll=35,-70";
+  await p.run(["start", marker]);
+  assert.equal(p.state().active.place, null);
+  await p.run(["start", marker + "&coordinate=40.0001,-75"]);
+  assert.deepEqual(p.state().active.zone, zone);
+  assert.equal(p.state().active.start, start);
 });
 
 test("a second Maps step uses the original disconnect fix and repeated lists preserve the chosen destination", async () => {
