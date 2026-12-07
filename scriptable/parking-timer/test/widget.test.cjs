@@ -68,6 +68,11 @@ function phone() {
     return { output, widget, labels, counters, rows, images, imageViews };
   };
   options.state = () => JSON.parse(db.get("local/parking-timer-v1.json"));
+  options.seedLegacyNote = note => {
+    const state = options.state();
+    state.active.note = note;
+    options.seed(state);
+  };
   options.seed = state => db.set("local/parking-timer-v1.json", JSON.stringify(state));
   return options;
 }
@@ -108,7 +113,7 @@ test("short and extended CarPlay visits keep overnight parking, navigation, note
   const date = new Date(p.now - 86400000).toISOString();
   await p.run(["start", "maps://?ll=40,-75", date]);
   await p.run(null, ["把这个车位存为常用地点", "包月停车"], "家里");
-  await p.run(null, ["填写楼层或车位号", "保存"], "B2-106");
+  p.seedLegacyNote("B2-106");
   const parked = p.state().active;
   for (const [elapsed, disconnect] of [
     [60000, "start"], [15 * 60000, "start"], [2 * 3600000, ["start", "maps://?ll=40,-75", date]]
@@ -151,7 +156,7 @@ test("a different place or uncertain GPS records a new parking session regardles
 test("a round trip back to the garage can be split once using the actual connection and disconnection times", async () => {
   const p = phone();
   await p.run(["start", "maps://?ll=40,-75"]);
-  await p.run(null, ["填写楼层或车位号", "保存"], "B2-106");
+  p.seedLegacyNote("B2-106");
   const original = p.state().active;
   p.now += 86400000;
   const departure = p.now;
@@ -241,7 +246,7 @@ test("timeout or denied location preserves timer; failed geocoding preserves coo
 test("parking note and original start survive an undo", async () => {
   const p = phone(), start = p.now;
   await p.run(null, ["用手机当前位置开始停车"]);
-  await p.run(null, ["填写楼层或车位号", "保存"], "B2 · 106");
+  p.seedLegacyNote("B2 · 106");
   p.now += 3600000;
   await p.run(null, ["结束本次停车"]);
   await p.run(null, ["恢复上次停车计时"]);
@@ -274,7 +279,7 @@ test("an address arriving after a note edit keeps the note and saved coordinates
   const pending = p.run("start");
   await started;
   assert.equal(p.state().active.place.lat, 31);
-  await p.run(null, ["填写楼层或车位号", "保存"], "C-207");
+  p.seedLegacyNote("C-207");
   deliver([{ thoroughfare: "测试路", subThoroughfare: "8号" }]);
   await pending;
   assert.equal(p.state().active.place.name, "测试路8号");
@@ -334,7 +339,7 @@ test("a saved home garage fixes the active office destination once, without samp
   p.seed({ active: session, last: null, zones: [home] });
   let fixes = 0;
   p.gps = () => { fixes++; return { latitude: office.lat, longitude: office.lon }; };
-  await p.run(null, ["常用停车地点", "家里车库 · 包月", "在地图上查看"]);
+  await p.run(null, ["常用停车地点"]);
   await p.run(null, ["更正停车位置", "家里车库"]);
   await p.run("start");
   await p.run(null, ["找车"]);
@@ -358,7 +363,7 @@ test("recording a parked car from a known garage preserves the last trip and sta
   const last = { id: "office", start: p.now - 20000, end: p.now - 10000, place: { lat: 45, lon: -70 } };
   p.seed({ active: null, last, zones: [zone] });
   await p.run(null, ["关闭"]);
-  assert.deepEqual(p.actions, ["选择停车地点", "查看上次停车位置", "把上次车位存为常用地点", "常用停车地点", "用手机当前位置开始停车", "恢复上次停车计时", "管理自家车辆", "切换到临时用车"]);
+  assert.deepEqual(p.actions, ["选择停车地点", "查看上次停车位置", "把上次车位存为常用地点", "常用停车地点", "管理常用地点", "用手机当前位置开始停车", "恢复上次停车计时", "管理自家车辆", "切换到临时用车"]);
   await p.run(null, ["选择停车地点", "取消"]);
   assert.equal(p.state().active, null);
   await p.run(null, ["选择停车地点", "家里车库"]);
@@ -398,7 +403,7 @@ test("multiple Maps pins use distance at disconnect and either pin stays selecta
   assert.deepEqual(p.state().active.mapCandidates.map(pin => pin.name), ["北门", "南门"]);
   assert.equal(new URL((await p.run()).widget.url).searchParams.get("daddr"), "40,-75");
   const start = p.state().active.start;
-  await p.run(null, ["填写楼层或车位号", "保存"], "B2");
+  p.seedLegacyNote("B2");
   await p.run(null, ["更正停车位置", "取消"]);
   assert.equal(p.state().active.place.name, "北门");
   await p.run(null, ["更正停车位置", "地图车位 · 南门 · 56 米"]);
@@ -466,6 +471,31 @@ test("a missing or distant Maps fix cannot assign the only saved garage", async 
   assert.equal(p.state().active.zone, null);
 });
 
+test("an old parking session uses the car's unique monthly garage until actual coordinates arrive", async () => {
+  const p = phone();
+  const active = { id: "parked", start: p.now - 3600000, place: null, locationIssue: "地图没有返回固定车位" };
+  const monthly = { id: "monthly", name: "小区月租地库", type: "包月", lat: 40, lon: -75 };
+  const free = { id: "free", name: "公司", type: "免费", lat: 41, lon: -75 };
+  p.seed({ active, last: null, zones: [free, monthly] });
+  const w = await p.run(null, null, "", "medium");
+  assert.ok(w.labels.includes(monthly.name));
+  assert.ok(w.labels.some(t => t.includes("包月（推定）")));
+  assert.deepEqual(w.counters, [active.start]);
+  assert.equal(new URL(w.widget.url).searchParams.get("daddr"), "40,-75");
+  assert.ok(w.rows.some(row => row.url === w.widget.url));
+  await p.run(null, ["找车"]);
+  assert.deepEqual(p.maps, [w.widget.url]);
+  assert.ok(!p.actions.includes("填写楼层或车位号"));
+  assert.match((await p.run("status")).output, /推定包月停车场 · 小区月租地库/);
+  assert.deepEqual(p.state().active, active);
+  await p.run("sync\n41\n-75");
+  const confirmed = await p.run();
+  assert.ok(confirmed.labels.includes("公司"));
+  assert.ok(!confirmed.labels.some(t => t.includes("推定")));
+  assert.equal(p.state().active.zone.id, free.id);
+  assert.equal(p.state().active.start, active.start);
+});
+
 test("the system-wide marker is never offered for history, a different car, or unsupported iOS", async () => {
   const p = phone();
   const active = { id: "old", start: p.now - 60000, place: null, auto: true };
@@ -481,6 +511,23 @@ test("the system-wide marker is never offered for history, a different car, or u
     assert.match((await p.run()).widget.url, /^scriptable:/);
     await p.run(null, ["关闭"]);
     assert.ok(!p.actions.includes("关联地图停车标记") && !p.actions.includes("查看地图停车标记"));
+  }
+});
+
+test("ambiguous map pins suggest only the monthly garage supported by the candidates", async () => {
+  const p = phone();
+  const a = { id: "a", name: "家", type: "包月", lat: 40, lon: -75 };
+  const b = { ...a, id: "b", name: "公司", lat: 41 };
+  const pin = lat => ({ lat, lon: -75, source: "shared-pin", coordinateSource: "gps" });
+  const session = { id: "current", start: p.now, place: null };
+  for (const [lats, expected] of [
+    [[40.0001, 42], "40,-75"], [[40.0001, 41.0001], null], [[42, 43], null]
+  ]) {
+    p.seed({ active: { ...session, mapCandidates: lats.map(pin) }, last: null, zones: [a, b] });
+    const w = await p.run();
+    assert.equal(new URL(w.widget.url).searchParams.get("daddr"), expected);
+    assert.equal(w.labels.some(t => t.includes("推定")), expected !== null);
+    assert.equal(p.state().active.place, null);
   }
 });
 
@@ -665,7 +712,7 @@ test("the active parking menu offers relevant actions directly and omits GPS ret
   const p = phone();
   await p.run("start");
   await p.run(null, ["找车"]);
-  assert.deepEqual(p.actions, ["找车", "更正停车位置", "把这个车位存为常用地点", "常用停车地点", "填写楼层或车位号", "结束本次停车", "管理自家车辆", "切换到临时用车"]);
+  assert.deepEqual(p.actions, ["找车", "更正停车位置", "把这个车位存为常用地点", "常用停车地点", "结束本次停车", "管理自家车辆", "切换到临时用车"]);
 });
 
 test("another car's CarPlay events and navigation leave the owner's garage and timer intact", async () => {
@@ -673,7 +720,7 @@ test("another car's CarPlay events and navigation leave the owner's garage and t
   p.gps = () => ({ latitude: 40, longitude: -75, horizontalAccuracy: 5 });
   await p.run("start");
   await p.run(null, ["把这个车位存为常用地点", "包月停车"], "自家车库");
-  await p.run(null, ["填写楼层或车位号", "保存"], "B2-106");
+  p.seedLegacyNote("B2-106");
   const own = p.state().active;
   await p.run(null, ["切换到临时用车"]);
   assert.match((await p.run("status")).output, /临时用车 · 暂无停车记录/);
@@ -844,11 +891,11 @@ test("mark, revisit, reclassify and remove a parking zone without changing the p
   assert.ok((await p.run()).labels.includes("0:01:00"));
   await p.run("start");
   const since = p.state().active.start;
-  await p.run(null, ["常用停车地点", "小区地库 · 包月 · 当前停车", "编辑名称和停车方式", "保存为免费"], "公司车库");
+  await p.run(null, ["管理常用地点", "编辑名称和停车方式", "保存为免费"], "公司车库");
   assert.equal(p.state().zones.length, 1);
   assert.ok((await p.run()).labels.some(text => text.startsWith("免费停车 · ")));
   assert.ok((await p.run()).labels.includes("公司车库"));
-  await p.run(null, ["常用停车地点", "公司车库 · 免费 · 当前停车", "从常用地点移除", "确认移除"]);
+  await p.run(null, ["管理常用地点", "从常用地点移除", "确认移除"]);
   assert.deepEqual((await p.run()).counters, [since]);
   assert.equal(p.state().zones.length, 0);
 });
@@ -860,14 +907,14 @@ test("saved places open independently of a parking session and route to the sele
   const home = { id: "house", name: "家", lat: 31, lon: 121, type: "包月" };
   const office = { id: "work", name: "办公室", lat: 40, lon: -75, type: "免费" };
   p.seed({ active: null, last: null, zones: [home, office] });
-  const path = ["常用停车地点", "办公室 · 免费"];
-  await p.run(null, [...path, "在地图上查看"]);
+  const path = ["管理常用地点", "办公室 · 免费"];
+  await p.run(null, ["常用停车地点", "办公室 · 免费"]);
   assert.deepEqual(p.maps, ["https://maps.apple.com/?ll=40,-75&q=" + encodeURIComponent("办公室")]);
   await p.run(null, [...path, "从常用地点移除", "返回"]);
   assert.deepEqual(p.state().zones, [home, office]);
   await p.run(null, [...path, "编辑名称和停车方式", "保存为包月"], "公司地库");
   assert.deepEqual(p.state().zones, [home, { ...office, name: "公司地库", type: "包月" }]);
-  await p.run(null, ["常用停车地点", "公司地库 · 包月", "从常用地点移除", "确认移除"]);
+  await p.run(null, ["管理常用地点", "公司地库 · 包月", "从常用地点移除", "确认移除"]);
   assert.deepEqual(p.state(), { active: null, last: null, zones: [home] });
 });
 
@@ -1088,8 +1135,7 @@ test("a mainland Shortcuts URL round-trips unchanged for the garage, the matched
   assert.equal(zone.lat, 39.91640428);
   assert.equal(zone.lon, 116.41024450);
   assert.equal(zone.coordinateSource, "shortcut");
-  const path = ["常用停车地点", "车库"];
-  await p.run(null, [...path, "在地图上查看"]);
+  await p.run(null, ["常用停车地点"]);
   for (const [i, url] of p.maps.entries()) {
     assert.deepEqual(new URL(url).searchParams.get(i ? "daddr" : "ll").split(",").map(Number), pair.split(",").map(Number));
   }
@@ -1110,7 +1156,7 @@ test("legacy shortcut repair previews before saving and only updates the selecte
   const old = { zones: [zone, other], active: { id: "session", start: p.now, zone, place: { ...zone, source: "shared-pin" } },
     last: { id: "prior", start: p.now - 30000, end: p.now, zone, place: { lat: 40, lon: 116 } } };
   p.seed(old);
-  const path = ["常用停车地点", "家 · 包月 · 当前停车"];
+  const path = ["管理常用地点", "家 · 包月 · 当前停车"];
   await p.run(null, [...path, "修正旧地点的位置偏移", "在地图上预览"]);
   assert.deepEqual(p.state(), old);
   assert.equal(new URL(p.maps[0]).searchParams.get("ll"), "39.915,116.404");
@@ -1135,7 +1181,7 @@ test("existing shortcut records from the previous version open their stored URL 
   const previous = { zones: [zone], last: null, active: { id: "previous", start: p.now, zone,
     place: { ...zone, source: "shared-pin" }, useRecordedPlace: false } };
   p.seed(previous);
-  await p.run(null, ["常用停车地点", "旧车库 · 免费 · 当前停车", "在地图上查看"]);
+  await p.run(null, ["常用停车地点"]);
   await p.run(null, ["找车"]);
   await p.run(null, ["找车"]);
   assert.deepEqual(p.maps.map((url, i) => new URL(url).searchParams.get(i ? "daddr" : "ll")),

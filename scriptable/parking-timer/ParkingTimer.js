@@ -186,9 +186,11 @@ function summary(state) {
   const s = state.active || state.last;
   if (!s) return [state.vehicleName, "暂无停车记录"].filter(Boolean).join(" · ");
   const title = state.active ? "已停 " : "上次停车 ";
+  const inferred = inferredMonthlyZone(state);
   return [state.vehicleName, s.zone?.type ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
     s.end != null ? "结束 " + dateText(s.end) : "", s.note,
-    (!s.zone?.type && s.zone?.name) || s.place?.name || (s.place ? "已保存停车坐标" : missingPlaceText(s)),
+    inferred ? "推定包月停车场 · " + inferred.name :
+      (!s.zone?.type && s.zone?.name) || s.place?.name || (s.place ? "已保存停车坐标" : missingPlaceText(s)),
     s.place?.source === "disconnect-gps" ? "车位来源：断开时的手机定位" : "",
     s.place?.source === "connection-gps" ? "车位来源：回到车内连接时的定位" : "",
     state.active && s.mapCandidates?.length > 1 ? "收到 " + s.mapCandidates.length + " 个地图车位，可在「更正停车位置」中选择。" : "",
@@ -540,12 +542,33 @@ function savedParkingZone(state) {
   return session?.zone?.id && state.zones?.find(zone => zone.id === session.zone.id);
 }
 
+// Use the garage as a provisional destination. Leaving the session untouched
+// lets a later Maps or CarPlay fix confirm it or replace it.
+function inferredMonthlyZone(state) {
+  const s = state.active;
+  if (state.rentalMode !== false || !s || s.zone || s.place) return null;
+  if (s.mapCandidates?.length) {
+    const matches = new Set();
+    for (const pin of s.mapCandidates) {
+      if (pin?.source !== "shared-pin" || !canMarkPlace(pin) || pin.distance > zoneRadius ||
+          (pin.vehicle && pin.vehicle !== (state.vehicleName || "自家车"))) continue;
+      const zone = matchZone(state.zones, { ...gpsPoint(pin), accuracy: 0 });
+      if (zone?.type === "包月") matches.add(zone);
+    }
+    return matches.size === 1 ? [...matches][0] : null;
+  }
+  const monthly = (state.zones || []).filter(z => z.type === "包月" && mapURL({ place: z }));
+  return monthly.length === 1 ? monthly[0] : null;
+}
+
 function parkingLinks(state) {
   const session = state.active || state.last;
   const saved = savedParkingZone(state);
   const isCandidate = session?.mapCandidates?.some(pin => samePoint(pin, session.place) &&
     pin.coordinateSource === session.place.coordinateSource);
   if (saved && !isCandidate) return { pin: mapURL({ place: saved }, true, "w", saved.name), walk: mapURL({ place: saved }) };
+  const inferred = inferredMonthlyZone(state);
+  if (inferred) return { inferred, pin: mapURL({ place: inferred }, true, "w", inferred.name), walk: mapURL({ place: inferred }) };
   const pin = mapURL(session, true), walk = mapURL(session);
   if (!pin && state.active && state.active.auto !== false && state.canUseSystemMarker) {
     const [major, minor] = Device.systemVersion().split(".").map(Number);
@@ -673,7 +696,7 @@ function widget(state, error) {
   }
   timeRow.addSpacer();
   if (!small) info.addSpacer(4);
-  const parkedLabel = s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
+  const parkedLabel = links?.inferred ? "包月（推定） · " : s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
   const dateRow = centeredRow(info);
   label(dateRow, s ? parkedLabel + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", small ? 9 : 11, muted);
   dateRow.addSpacer();
@@ -695,7 +718,7 @@ function widget(state, error) {
       marker.tintColor = accent;
       place.addSpacer(3);
     }
-    const placeLabel = [savedParkingZone(state)?.name || s.zone?.name, s.note].filter(Boolean).join(" · ") ||
+    const placeLabel = [savedParkingZone(state)?.name || s.zone?.name || links?.inferred?.name, s.note].filter(Boolean).join(" · ") ||
       s.place?.name || (links?.marker ? "查看地图停车标记" : s.place ? "查看停车位置" : missingPlaceText(s));
     label(place, placeLabel, small ? 10 : 12, ink);
     place.addSpacer();
@@ -707,23 +730,36 @@ function widget(state, error) {
   return w;
 }
 
-async function savedZones() {
+async function savedZones(manage = false) {
   const { zones = [], active } = readState();
   const list = new Alert();
-  list.title = "常用停车地点";
+  list.title = manage ? "管理常用地点" : "常用停车地点";
   if (!zones.length) {
     list.message = "还没有常用停车地点。停车后可以在主菜单保存车位，也可以从苹果地图分享地点给脚本。";
     list.addAction("好");
     await list.presentAlert();
     return;
   }
-  for (const zone of zones) {
-    list.addAction(zone.name + (zone.type ? " · " + zone.type : "") + (active?.zone?.id === zone.id ? " · 当前停车" : ""));
+  let zone = zones[0];
+  if (zones.length > 1) {
+    for (const entry of zones) {
+      list.addAction(entry.name + (entry.type ? " · " + entry.type : "") + (active?.zone?.id === entry.id ? " · 当前停车" : ""));
+    }
+    list.addCancelAction("返回");
+    const index = await list.presentSheet();
+    if (index < 0) return;
+    zone = zones[index];
   }
-  list.addCancelAction("返回");
-  const i = await list.presentSheet();
-  if (i < 0) return;
-  const zone = zones[i];
+  if (!manage) {
+    const url = mapURL({ place: zone }, true, "w", zone.name);
+    if (url) return Safari.open(url);
+    const notice = new Alert();
+    notice.title = "这个地点缺少可用的地图坐标";
+    notice.message = "可以从苹果地图分享该地点，重新保存。";
+    notice.addAction("好");
+    await notice.presentAlert();
+    return;
+  }
   const detail = new Alert();
   detail.title = zone.name;
   detail.message = zone.type ? zone.type + "停车" : "";
@@ -1016,7 +1052,8 @@ async function menu(state) {
   const alert = new Alert();
   alert.title = "停车计时 · " + (state.vehicleName || "自家车");
   const savedZone = savedParkingZone(state);
-  const where = savedZone?.name || s?.zone?.name || s?.place?.name;
+  const links = parkingLinks(state);
+  const where = savedZone?.name || s?.zone?.name || s?.place?.name || (links.inferred && links.inferred.name + "（包月，推定）");
   alert.message = state.active ? [where ? "停车地点：" + where : s.place ? "已记录停车位置" : "还没有本次车位",
     s.mapCandidates?.length > 1 ? "有 " + s.mapCandidates.length + " 个地图车位，可在「更正停车位置」中选择。" : "",
     "停入 " + dateText(s.start), s.note].filter(Boolean).join("\n") : "当前没有进行中的停车";
@@ -1033,7 +1070,6 @@ async function menu(state) {
       save(current);
     });
   }
-  const links = parkingLinks(state);
   if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
   if (links.marker) option("查看地图停车标记", () => Safari.open(links.marker));
   option(state.active ? "更正停车位置" : "选择停车地点", () => correctParking(state));
@@ -1052,6 +1088,7 @@ async function menu(state) {
     option(state.active ? "把这个车位存为常用地点" : "把上次车位存为常用地点", () => parkingZones(state));
   }
   option("常用停车地点", savedZones);
+  if (state.zones?.length) option("管理常用地点", () => savedZones(true));
   if (state.active) {
     if (!s.place || (Number.isFinite(s.place.accuracy) && s.place.accuracy > zoneRadius)) option("我在车旁，重新定位", async () => {
       if (readState().active?.id !== s.id) return;
@@ -1064,18 +1101,6 @@ async function menu(state) {
         "请确认 Scriptable 已获定位权限，在车旁信号较好的位置重试。停车计时仍在继续。";
       result.addAction("好");
       await result.presentAlert();
-    });
-    option("填写楼层或车位号", async () => {
-      const form = new Alert();
-      form.title = "填写楼层或车位号";
-      form.addTextField("例如 B2 · D区 · 106", s.note || "");
-      form.addAction("保存");
-      form.addCancelAction("取消");
-      if (await form.presentAlert() < 0) return;
-      const current = readState();
-      if (current.active?.id !== s.id) return;
-      current.active.note = form.textFieldValue(0).trim().slice(0, 80);
-      save(current);
     });
     option("结束本次停车", () => {
       if (readState().active?.id === s.id) return stop(false);
