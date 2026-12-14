@@ -741,14 +741,16 @@ async function savedZones(manage = false) {
   const list = new Alert();
   list.title = manage ? "管理常用地点" : "常用停车地点";
   let zone = zones[0];
-  if (zones.length > 1) {
+  if (!manage || zones.length > 1) {
+    if (!manage) list.addAction("添加常用停车地点");
     for (const entry of zones) {
       list.addAction(entry.name + (entry.type ? " · " + entry.type : "") + (active?.zone?.id === entry.id ? " · 当前停车" : ""));
     }
     list.addCancelAction("返回");
     const index = await list.presentSheet();
     if (index < 0) return;
-    zone = zones[index];
+    if (!manage && index === 0) return addSavedZone(stateAtOpen);
+    zone = zones[manage ? index : index - 1];
   }
   if (!manage) {
     const url = mapURL({ place: zone }, true, "w", zone.name);
@@ -1150,7 +1152,6 @@ async function menu(state) {
   if (canMarkPlace(s?.place) && !savedZone) {
     option(state.active ? "把这个车位存为常用地点" : "把上次车位存为常用地点", () => parkingZones(state));
   }
-  option("添加常用停车地点", () => addSavedZone(state));
   option("常用停车地点", savedZones);
   if (state.zones?.length) option("管理常用地点", () => savedZones(true));
   if (state.active) {
