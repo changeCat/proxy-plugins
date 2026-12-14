@@ -1,4 +1,5 @@
 // Variables used by Scriptable.
+// These must be at the very top of the file. Do not edit.
 // icon-color: teal; icon-glyph: parking;
 // share-sheet-inputs: url, plain-text;
 
@@ -55,12 +56,15 @@ function readState() {
       applyParkingPlace(active, state.zones, pin);
     }
   }
-  if (active?.place && !active.zone) {
-    const accuracy = visitAccuracy(active.place);
-    const zone = matchZone(state.zones, { ...gpsPoint(active.place), accuracy });
-    if (zone) active.zone = zone;
-  }
+  matchActiveZone(state);
   return state;
+}
+
+function matchActiveZone(state) {
+  const active = state.active;
+  if (!active?.place || active.zone) return;
+  const zone = matchZone(state.zones, { ...gpsPoint(active.place), accuracy: visitAccuracy(active.place) });
+  if (zone) active.zone = zone;
 }
 
 function save(state) {
@@ -731,15 +735,11 @@ function widget(state, error) {
 }
 
 async function savedZones(manage = false) {
-  const { zones = [], active } = readState();
+  const stateAtOpen = readState();
+  const { zones = [], active } = stateAtOpen;
+  if (!zones.length) return addSavedZone(stateAtOpen);
   const list = new Alert();
   list.title = manage ? "管理常用地点" : "常用停车地点";
-  if (!zones.length) {
-    list.message = "还没有常用停车地点。停车后可以在主菜单保存车位，也可以从苹果地图分享地点给脚本。";
-    list.addAction("好");
-    await list.presentAlert();
-    return;
-  }
   let zone = zones[0];
   if (zones.length > 1) {
     for (const entry of zones) {
@@ -859,29 +859,43 @@ function putZone(state, place, previous, name, choice) {
     region: existing?.region || place.region,
     coordinateSource: existing ? existing.coordinateSource : place.coordinateSource ||
       (place.source === "shared-pin" ? undefined : "gps"),
-    name: name.trim().slice(0, 40) || place.name || "常用车库",
+    name: (name.trim() || existing?.name || place.name || "常用车位").slice(0, 40),
     type: choice == null ? existing?.type || "" : choice === 0 ? "免费" : "包月"
   };
   state.zones = [...entries.filter(z => z.id !== zone.id), zone];
+  // Saving a garage may complete an earlier fix. Never replace the fix with the phone's current position.
+  if (state.active?.zone?.id === zone.id) state.active.zone = zone;
+  else matchActiveZone(state);
   return zone;
 }
 
-function mapLink(input) {
-  const link = input.match(/(?:https?:\/\/(?:maps\.apple\.com(?:\.cn)?|(?:[a-z0-9-]+\.)*maps\.apple)(?=[/?])|maps:\/\/)[^\s<>"，。]*/i)?.[0];
-  if (!link) return "";
-  return link.replace(/^maps:\/\/(?:maps\.apple\.com(?:\.cn)?)?\/?(?=\?|place[/?])/i, "https://maps.apple.com/")
-    .replace(/^(https?:\/\/maps\.apple\.com(?:\.cn)?)\?/i, "$1/?");
+function mapLinks(input) {
+  const links = input.match(/(?:https?:\/\/(?:maps\.apple\.com(?:\.cn)?|(?:[a-z0-9-]+\.)*maps\.apple)(?=[/?])|maps:\/\/)[^\s<>"，。]+/gi) || [];
+  return links.map(link => link.replace(/^maps:\/\/(?:maps\.apple\.com(?:\.cn)?)?\/?(?=\?|place[/?])/i, "https://maps.apple.com/")
+    .replace(/^(https?:\/\/maps\.apple\.com(?:\.cn)?)\?/i, "$1/?").replace(/&amp;/gi, "&"));
 }
 
-async function sharedPin(input, coordinateSource) {
-  let url = mapLink(input);
+const coordinates = /^\s*(-?\d+(?:\.\d+)?)\s*[,，]\s*(-?\d+(?:\.\d+)?)\s*$/;
+
+function mapCoordinates(value, coordinateSource) {
+  const pair = (value || "").match(coordinates);
+  if (!pair || Math.abs(Number(pair[1])) > 90 || Math.abs(Number(pair[2])) > 180) return null;
+  const point = { lat: Number(pair[1]), lon: Number(pair[2]) };
+  const raw = coordinateSource === "shortcut" ? point : fromMapPoint(point);
+  return { ...raw, source: "shared-pin", coordinateSource };
+}
+
+async function sharedPin(url, coordinateSource) {
   if (/^https:\/\/(?:[a-z0-9-]+\.)*maps\.apple\//i.test(url)) {
-    const request = new Request(url);
-    request.timeoutInterval = 6;
-    let target;
-    request.onRedirect = next => { target = next.url; return null; };
-    try { await request.load(); } catch (_) { /* A stopped redirect can cancel the request. */ }
-    url = target || request.response?.headers?.Location || request.response?.headers?.location || "";
+    let request, target;
+    try {
+      request = new Request(url);
+      request.timeoutInterval = 6;
+      request.onRedirect = next => { target = next.url; return null; };
+      await request.load();
+    } catch (_) { /* A stopped redirect can cancel the request. */ }
+    const response = request?.response;
+    url = target || response?.headers?.Location || response?.headers?.location || response?.url || "";
   }
   // Accept place links only. A map viewport, route or dynamic parked-car ID is not a fixed pin.
   const query = url.match(/^https?:\/\/maps\.apple\.com(?:\.cn)?\/(?:place\/?)?\?([^#\s]+)/i)?.[1];
@@ -895,14 +909,26 @@ async function sharedPin(input, coordinateSource) {
   }
   if (params.has("saddr") || params.has("daddr")) return null;
   if (params.get("place-id") === "parked-car" && !params.get("coordinate")) return null;
-  const coordinates = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/;
   // When q specifies coordinates, ll may only describe the map's viewport.
   const value = params.get("coordinate") || (coordinates.test(params.get("q")) ? params.get("q") : params.get("ll"));
-  const pair = (value || "").match(coordinates);
-  if (!pair || Math.abs(Number(pair[1])) > 90 || Math.abs(Number(pair[2])) > 180) return null;
-  const point = { lat: Number(pair[1]), lon: Number(pair[2]) };
-  const raw = coordinateSource === "shortcut" ? point : fromMapPoint(point);
-  return { ...raw, source: "shared-pin", coordinateSource };
+  const place = mapCoordinates(value, coordinateSource);
+  if (place && params.get("name")) place.name = params.get("name").trim().slice(0, 60);
+  return place;
+}
+
+async function firstMapPin(texts, coordinateSource) {
+  const links = new Set(texts.flatMap(mapLinks));
+  for (const url of links) {
+    const place = await sharedPin(url, coordinateSource);
+    if (place) return place;
+  }
+  if (!links.size && coordinateSource === "maps-share") {
+    for (const text of texts) {
+      const place = mapCoordinates(text, coordinateSource);
+      if (place) return place;
+    }
+  }
+  return null;
 }
 
 // Coordinates from a Shortcuts Location are GPS coordinates. A Maps URL retains
@@ -920,7 +946,7 @@ async function parkingPins(locations, vehicleName) {
       place = { lat, lon, source: "shared-pin", coordinateSource: "gps" };
     } else {
       const url = typeof item === "string" ? item : item?.url || item?.URL;
-      if (typeof url === "string") place = await sharedPin(url, "shortcut");
+      if (typeof url === "string") place = await firstMapPin([url], "shortcut");
     }
     if (!place) continue;
     if (item?.vehicle) place.vehicle = item.vehicle;
@@ -946,29 +972,59 @@ function applyParkingPlace(session, zones, place) {
   delete session.locationIssue;
 }
 
-async function importPin(input, coordinateSource, parkedAt) {
-  const target = readState();
-  const place = await sharedPin(input, coordinateSource);
+async function addSavedZone(target) {
   const form = new Alert();
-  if (!place) {
-    form.title = "分享内容里没有固定落点";
-    form.message = "在苹果地图放大停车位置，长按同一点放置大头针，再分享新标记。短链接需要联网展开。";
-    form.addAction("好");
-    await form.presentAlert();
-    return;
-  }
+  form.title = "添加常用停车地点";
+  form.message = (target.vehicleName || "自家车") + " · 粘贴苹果地图的地点链接或纬度、经度。无需在车旁，不会开始新计时。";
+  form.addTextField("地点名称，例如 家里车库");
+  form.addTextField("地图链接或纬度,经度");
+  form.addAction("免费停车");
+  form.addAction("包月停车");
+  form.addCancelAction("取消");
+  const type = await form.presentAlert();
+  if (type < 0) return;
+  const place = await firstMapPin([form.textFieldValue(1)], "maps-share");
+  if (!place) return missingPin(target);
+  const result = await importZone(target, place, form.textFieldValue(0), type);
+  if (!result || !target.active) return;
+  const { state, zone } = result;
+  if (state.active?.id !== target.active.id || !needsParkingFix(state.active)) return;
+  const confirm = new Alert();
+  confirm.title = "已保存「" + zone.name + "」";
+  confirm.message = "本次停车还缺少可靠坐标。确认车停在这里，会保留原停入时间和备注。";
+  confirm.addAction("车停在这里");
+  confirm.addCancelAction("只保存地点");
+  if (await confirm.presentAlert() === 0) recordParking(state, zone, null, true);
+}
+
+async function missingPin(target) {
+  const form = new Alert();
+  form.title = "没有读到固定车位";
+  form.message = "在苹果地图长按车位放置大头针，复制分享链接，或手动填入纬度,经度。短链接需要联网展开。";
+  form.addAction("手动添加常用地点");
+  form.addCancelAction("好");
+  if (await form.presentAlert() === 0) return addSavedZone(target);
+}
+
+async function importPin(texts, coordinateSource, parkedAt) {
+  const target = readState();
+  const place = await firstMapPin(texts, coordinateSource);
+  if (!place) return missingPin(target);
+  const form = new Alert();
   const active = target.active;
   form.title = "保存分享的车位";
   if (target.vehicleName) form.message = target.vehicleName;
   const known = target.zones?.find(zone => samePoint(gpsPoint(zone), gpsPoint(place)));
-  form.addTextField("地点名称，例如 家里车库", known?.name || "");
+  form.addTextField("地点名称，例如 家里车库", known?.name || place.name || "");
   if (active) form.addAction("车停在这里");
   form.addAction(active ? "只保存地点" : "保存地点");
   form.addCancelAction("取消");
   const choice = await form.presentAlert();
   if (choice < 0) return;
-  const name = form.textFieldValue(0);
-  const apply = active && choice === 0;
+  await importZone(target, place, form.textFieldValue(0), null, active && choice === 0, parkedAt);
+}
+
+async function importZone(target, place, name, type, apply = false, parkedAt) {
   const state = readState();
   if (state.ownedId !== target.ownedId || state.rentalMode !== target.rentalMode) {
     const notice = new Alert();
@@ -977,8 +1033,8 @@ async function importPin(input, coordinateSource, parkedAt) {
     await notice.presentAlert();
     return;
   }
-  const zone = putZone(state, place, null, name || known?.name || "常用车位");
-  if (apply && state.active?.id === active.id) {
+  const zone = putZone(state, place, null, name, type);
+  if (apply && state.active?.id === target.active.id) {
     const { time } = parkedTime(parkedAt, state.last?.end, Date.now());
     if (time != null) {
       state.active.start = time;
@@ -990,6 +1046,7 @@ async function importPin(input, coordinateSource, parkedAt) {
     delete state.active.locationIssue;
   }
   save(state);
+  return { state, zone };
 }
 
 async function correctParking(target) {
@@ -1019,12 +1076,12 @@ async function correctParking(target) {
   if (!selected && !place) {
     const input = new Alert();
     input.title = "粘贴实际车位";
-    input.message = "在苹果地图分享车库或大头针，复制链接后粘贴到这里。";
-    input.addTextField("苹果地图链接");
+    input.message = "粘贴苹果地图车库或大头针的分享链接，也可填入纬度,经度。";
+    input.addTextField("地图链接或纬度,经度");
     input.addAction("保存车位");
     input.addCancelAction("取消");
     if (await input.presentAlert() < 0) return;
-    place = await sharedPin(input.textFieldValue(0), "maps-share");
+    place = await firstMapPin([input.textFieldValue(0)], "maps-share");
     if (!place) {
       const error = new Alert();
       error.title = "链接中没有固定车位";
@@ -1034,11 +1091,16 @@ async function correctParking(target) {
       return;
     }
   }
+  recordParking(target, selected, place);
+}
+
+function recordParking(target, selected, place, onlyIfMissing = false) {
   const state = readState();
   if (state.ownedId !== target.ownedId || state.rentalMode !== target.rentalMode ||
       state.active?.id !== target.active?.id || state.last?.id !== target.last?.id) return;
+  if (onlyIfMissing && !needsParkingFix(state.active)) return;
   const zone = selected ? state.zones?.find(z => z.id === selected.id) : null;
-  if (selected && !zone) return;
+  if (selected && (!zone || !samePoint(gpsPoint(zone), gpsPoint(selected)))) return;
   const s = state.active || { id: UUID.string(), start: Date.now(), auto: false, note: "" };
   state.active = s;
   applyParkingPlace(s, state.zones, zone ? { ...zone, source: "shared-pin" } : place);
@@ -1072,6 +1134,7 @@ async function menu(state) {
   }
   if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
   if (links.marker) option("查看地图停车标记", () => Safari.open(links.marker));
+  if (links.inferred) option("确认停在「" + links.inferred.name + "」", () => recordParking(state, links.inferred, null, true));
   option(state.active ? "更正停车位置" : "选择停车地点", () => correctParking(state));
   const visit = state.returnToPlace;
   if (state.active && visit?.id === s.id) option("实际开走又返回，分开计时", () => {
@@ -1087,6 +1150,7 @@ async function menu(state) {
   if (canMarkPlace(s?.place) && !savedZone) {
     option(state.active ? "把这个车位存为常用地点" : "把上次车位存为常用地点", () => parkingZones(state));
   }
+  option("添加常用停车地点", () => addSavedZone(state));
   option("常用停车地点", savedZones);
   if (state.zones?.length) option("管理常用地点", () => savedZones(true));
   if (state.active) {
@@ -1180,17 +1244,20 @@ async function main() {
       Script.setShortcutOutput(await associateMapMarker(readState(), input.replace(/^sync\r?\n/, "")));
       return;
     }
-    const texts = [...values, ...typed].map(v => typeof v === "string" ? v : v?.url || v?.URL)
+    // Share extensions may supply both a title and a URL, or expose the URL only via args.all.
+    const fromShareSheet = param == null && !config.runsWithSiri;
+    const shared = fromShareSheet ? args.all || [] : [];
+    const texts = [...values, ...typed, ...shared].map(v => typeof v === "string" ? v : v?.url || v?.URL)
       .filter(v => typeof v === "string");
-    const link = texts.map(mapLink).find(Boolean);
+    const hasLink = texts.some(text => mapLinks(text).length);
     const first = texts[0]?.trim() || "";
-    if ((/^start$/i.test(first) && (values.length > 1 || texts.length > 1)) ||
-        (/^start\s+/i.test(first) && link)) {
+    if ((/^start$/i.test(first) && (values.length > 1 || typed.length)) ||
+        (/^start\s+/i.test(first) && hasLink)) {
       // The original list reserves the third item for the Maps parking date.
       // Also accept multiple links, native URL items and a nested candidate list.
       const items = [...values.slice(1), ...typed];
       let parkedAt;
-      if (typeof values[2] === "string" && !mapLink(values[2])) {
+      if (typeof values[2] === "string" && !mapLinks(values[2]).length) {
         parkedAt = values[2];
         items.splice(1, 1);
       }
@@ -1198,13 +1265,12 @@ async function main() {
       Script.setShortcutOutput(await start(true, items.flat(), parkedAt));
       return;
     }
-    if (param == null && !link && values.length === 1 && /^(?:start|stop|status|manual-start|manual-stop)$/i.test(first)) {
+    if (param == null && !hasLink && values.length === 1 && /^(?:start|stop|status|manual-start|manual-stop)$/i.test(first)) {
       Script.setShortcutOutput(await runCommand(first.toLowerCase()));
       return;
     }
-    if (link || (config.runsInActionExtension && param == null)) {
-      const fromShareSheet = config.runsInActionExtension && param == null && !config.runsWithSiri;
-      await importPin(link || "", fromShareSheet ? "maps-share" : "shortcut", values[1]);
+    if (hasLink || (fromShareSheet && (config.runsInActionExtension || texts.some(t => coordinates.test(t))))) {
+      await importPin(texts, fromShareSheet ? "maps-share" : "shortcut", fromShareSheet ? undefined : values[1]);
       return;
     }
     if (values.length || typed.length || param != null) {
