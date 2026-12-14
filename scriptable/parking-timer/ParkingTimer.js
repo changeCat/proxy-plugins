@@ -734,34 +734,22 @@ function widget(state, error) {
   return w;
 }
 
-async function savedZones(manage = false) {
+async function savedZones() {
   const stateAtOpen = readState();
   const { zones = [], active } = stateAtOpen;
   if (!zones.length) return addSavedZone(stateAtOpen);
   const list = new Alert();
-  list.title = manage ? "管理常用地点" : "常用停车地点";
-  let zone = zones[0];
-  if (!manage || zones.length > 1) {
-    if (!manage) list.addAction("添加常用停车地点");
-    for (const entry of zones) {
-      list.addAction(entry.name + (entry.type ? " · " + entry.type : "") + (active?.zone?.id === entry.id ? " · 当前停车" : ""));
-    }
-    list.addCancelAction("返回");
-    const index = await list.presentSheet();
-    if (index < 0) return;
-    if (!manage && index === 0) return addSavedZone(stateAtOpen);
-    zone = zones[manage ? index : index - 1];
+  list.title = "常用停车地点";
+  list.addAction("添加常用停车地点");
+  for (const entry of zones) {
+    list.addAction(entry.name + (entry.type ? " · " + entry.type : "") + (active?.zone?.id === entry.id ? " · 当前停车" : ""));
   }
-  if (!manage) {
-    const url = mapURL({ place: zone }, true, "w", zone.name);
-    if (url) return Safari.open(url);
-    const notice = new Alert();
-    notice.title = "这个地点缺少可用的地图坐标";
-    notice.message = "可以从苹果地图分享该地点，重新保存。";
-    notice.addAction("好");
-    await notice.presentAlert();
-    return;
-  }
+  list.addCancelAction("返回");
+  const index = await list.presentSheet();
+  if (index < 0) return;
+  if (index === 0) return addSavedZone(stateAtOpen);
+
+  const zone = zones[index - 1];
   const detail = new Alert();
   detail.title = zone.name;
   detail.message = zone.type ? zone.type + "停车" : "";
@@ -774,7 +762,16 @@ async function savedZones(manage = false) {
   detail.addCancelAction("关闭");
   const action = await detail.presentSheet();
   if (action < 0) return;
-  if (action === 0) return Safari.open(mapURL({ place: zone }, true, "w", zone.name));
+  if (action === 0) {
+    const url = mapURL({ place: zone }, true, "w", zone.name);
+    if (url) return Safari.open(url);
+    const notice = new Alert();
+    notice.title = "这个地点缺少可用的地图坐标";
+    notice.message = "可以从苹果地图分享该地点，重新保存。";
+    notice.addAction("好");
+    await notice.presentAlert();
+    return;
+  }
   if (action === 3) return repairShortcutZone(zone);
 
   const remove = action === 2;
@@ -1153,7 +1150,6 @@ async function menu(state) {
     option(state.active ? "把这个车位存为常用地点" : "把上次车位存为常用地点", () => parkingZones(state));
   }
   option("常用停车地点", savedZones);
-  if (state.zones?.length) option("管理常用地点", () => savedZones(true));
   if (state.active) {
     if (!s.place || (Number.isFinite(s.place.accuracy) && s.place.accuracy > zoneRadius)) option("我在车旁，重新定位", async () => {
       if (readState().active?.id !== s.id) return;
