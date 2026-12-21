@@ -190,11 +190,9 @@ function summary(state) {
   const s = state.active || state.last;
   if (!s) return [state.vehicleName, "暂无停车记录"].filter(Boolean).join(" · ");
   const title = state.active ? "已停 " : "上次停车 ";
-  const inferred = inferredMonthlyZone(state);
   return [state.vehicleName, s.zone?.type ? s.zone.type + "停车 · " + s.zone.name : title + duration(s.start, s.end ?? Date.now()), "停入 " + dateText(s.start),
     s.end != null ? "结束 " + dateText(s.end) : "", s.note,
-    inferred ? "推定包月停车场 · " + inferred.name :
-      (!s.zone?.type && s.zone?.name) || s.place?.name || (s.place ? "已保存停车坐标" : missingPlaceText(s)),
+    (!s.zone?.type && s.zone?.name) || s.place?.name || (s.place ? "已保存停车坐标" : missingPlaceText(s)),
     s.place?.source === "disconnect-gps" ? "车位来源：断开时的手机定位" : "",
     s.place?.source === "connection-gps" ? "车位来源：回到车内连接时的定位" : "",
     state.active && s.mapCandidates?.length > 1 ? "收到 " + s.mapCandidates.length + " 个地图车位，可在「更正停车位置」中选择。" : "",
@@ -372,8 +370,9 @@ async function start(auto, locations, parkedAt) {
       save(latest);
       return summary(latest);
     }
+    const { time, overlap, issue } = parkedAt == null ? {} : parkedTime(parkedAt, latest.last?.end, Date.now());
     const previousPlaceMatches = !active.place || sameParkingPlace(latest, place);
-    if (place && needsPin) {
+    if (place && needsPin && overlap == null) {
       if (active.place?.source === "disconnect-gps" && visitAccuracy(active.place) <= zoneRadius && !previousPlaceMatches) {
         // Maps can still be showing the previous trip immediately after disconnect.
         active.mapCandidates = pins;
@@ -384,7 +383,6 @@ async function start(auto, locations, parkedAt) {
       save(latest);
     }
     if (parkedAt == null || active.timeFromMaps) return summary(latest);
-    const { time, overlap, issue } = parkedTime(parkedAt, latest.last?.end, Date.now());
     if (issue && overlap == null) return "已保留原时间。" + issue + "\n" + summary(latest);
     const samePlace = previousPlaceMatches && sameParkingPlace(latest, place);
     if (!samePlace || overlap != null) {
@@ -409,7 +407,12 @@ async function start(auto, locations, parkedAt) {
   if (locations === undefined) {
     await locate(s.id, visit, auto ? "disconnect-gps" : undefined);
   } else {
-    const pins = await parkingPins(locations, state.vehicleName || "自家车");
+    let pins = await parkingPins(locations, state.vehicleName || "自家车");
+    if (pins.length > 1) parkedAt = undefined; // A single timestamp cannot identify one of several cars.
+    const { time, overlap, issue } = parkedTime(parkedAt, state.last?.end, s.start);
+    // A marker from before checkout cannot establish that the car stayed put.
+    // Fall back to the disconnect fix before deciding whether to resume the timer.
+    if (overlap != null) pins = [];
     let place = pins[0];
     if (pins.length > 1) {
       const fix = (await samplePlace()).place;
@@ -425,11 +428,7 @@ async function start(auto, locations, parkedAt) {
       return summary(latest);
     }
     if (latest.active?.id === s.id && !latest.active.place) {
-      if (pins.length > 1) {
-        latest.active.mapCandidates = pins;
-        parkedAt = undefined; // A single timestamp cannot identify one of several cars.
-      }
-      const { time, overlap, issue } = parkedTime(parkedAt, latest.last?.end, s.start);
+      if (pins.length > 1) latest.active.mapCandidates = pins;
       if (parkedAt != null) dateIssue = issue;
       if (overlap != null || (!place && time != null)) {
         dateIssue = offerMapTime(latest.active, overlap ?? time, issue || "地图没有返回固定车位。");
@@ -546,9 +545,8 @@ function savedParkingZone(state) {
   return session?.zone?.id && state.zones?.find(zone => zone.id === session.zone.id);
 }
 
-// Use the garage as a provisional destination. Leaving the session untouched
-// lets a later Maps or CarPlay fix confirm it or replace it.
-function inferredMonthlyZone(state) {
+// A monthly garage is only a menu suggestion until the driver confirms it.
+function suggestedMonthlyZone(state) {
   const s = state.active;
   if (state.rentalMode !== false || !s || s.zone || s.place) return null;
   if (s.mapCandidates?.length) {
@@ -571,8 +569,6 @@ function parkingLinks(state) {
   const isCandidate = session?.mapCandidates?.some(pin => samePoint(pin, session.place) &&
     pin.coordinateSource === session.place.coordinateSource);
   if (saved && !isCandidate) return { pin: mapURL({ place: saved }, true, "w", saved.name), walk: mapURL({ place: saved }) };
-  const inferred = inferredMonthlyZone(state);
-  if (inferred) return { inferred, pin: mapURL({ place: inferred }, true, "w", inferred.name), walk: mapURL({ place: inferred }) };
   const pin = mapURL(session, true), walk = mapURL(session);
   if (!pin && state.active && state.active.auto !== false && state.canUseSystemMarker) {
     const [major, minor] = Device.systemVersion().split(".").map(Number);
@@ -700,7 +696,7 @@ function widget(state, error) {
   }
   timeRow.addSpacer();
   if (!small) info.addSpacer(4);
-  const parkedLabel = links?.inferred ? "包月（推定） · " : s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
+  const parkedLabel = s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
   const dateRow = centeredRow(info);
   label(dateRow, s ? parkedLabel + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", small ? 9 : 11, muted);
   dateRow.addSpacer();
@@ -722,7 +718,7 @@ function widget(state, error) {
       marker.tintColor = accent;
       place.addSpacer(3);
     }
-    const placeLabel = [savedParkingZone(state)?.name || s.zone?.name || links?.inferred?.name, s.note].filter(Boolean).join(" · ") ||
+    const placeLabel = [savedParkingZone(state)?.name || s.zone?.name, s.note].filter(Boolean).join(" · ") ||
       s.place?.name || (links?.marker ? "查看地图停车标记" : s.place ? "查看停车位置" : missingPlaceText(s));
     label(place, placeLabel, small ? 10 : 12, ink);
     place.addSpacer();
@@ -1114,7 +1110,7 @@ async function menu(state) {
   alert.title = "停车计时 · " + (state.vehicleName || "自家车");
   const savedZone = savedParkingZone(state);
   const links = parkingLinks(state);
-  const where = savedZone?.name || s?.zone?.name || s?.place?.name || (links.inferred && links.inferred.name + "（包月，推定）");
+  const where = savedZone?.name || s?.zone?.name || s?.place?.name;
   alert.message = state.active ? [where ? "停车地点：" + where : s.place ? "已记录停车位置" : "还没有本次车位",
     s.mapCandidates?.length > 1 ? "有 " + s.mapCandidates.length + " 个地图车位，可在「更正停车位置」中选择。" : "",
     "停入 " + dateText(s.start), s.note].filter(Boolean).join("\n") : "当前没有进行中的停车";
@@ -1133,7 +1129,8 @@ async function menu(state) {
   }
   if (state.active && (links.walk || links.pin)) option("找车", () => Safari.open(links.walk || links.pin));
   if (links.marker) option("查看地图停车标记", () => Safari.open(links.marker));
-  if (links.inferred) option("确认停在「" + links.inferred.name + "」", () => recordParking(state, links.inferred, null, true));
+  const suggested = suggestedMonthlyZone(state);
+  if (suggested) option("确认停在「" + suggested.name + "」", () => recordParking(state, suggested, null, true));
   option(state.active ? "更正停车位置" : "选择停车地点", () => correctParking(state));
   const visit = state.returnToPlace;
   if (state.active && visit?.id === s.id) option("实际开走又返回，分开计时", () => {

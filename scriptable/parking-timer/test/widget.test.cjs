@@ -471,22 +471,93 @@ test("a missing or distant Maps fix cannot assign the only saved garage", async 
   assert.equal(p.state().active.zone, null);
 });
 
-test("an old parking session uses the car's unique monthly garage until actual coordinates arrive", async () => {
+test("leaving a monthly garage with no fix at the next stop opens Maps until the new pin arrives", async () => {
+  const p = phone();
+  const home = { id: "home", name: "小区地库", type: "包月", lat: 40, lon: -75 };
+  p.seed({ active: null, last: null, zones: [home] });
+  await p.run(["start", "maps://?ll=40,-75"]);
+  p.now += 3600000;
+  await p.run("stop");
+  p.now += 900000;
+  p.gps = () => { throw Error("unavailable"); };
+  const marker = "https://maps.apple.com/place?place-id=parked-car";
+  const { output } = await p.run(["start", marker]);
+  assert.doesNotMatch(output, /小区地库|推定/);
+  const arrival = p.now;
+  assert.equal(p.state().last.zone.id, home.id);
+  assert.equal(p.state().active.place, null);
+  p.now += 300000;
+  const w = await p.run(null, null, "", "medium");
+  assert.deepEqual(w.counters, [arrival]);
+  assert.ok(w.labels.includes("查看地图停车标记"));
+  assert.ok(!w.labels.includes(home.name));
+  assert.equal(w.widget.url, marker);
+  assert.ok(w.rows.some(row => row.url === marker));
+  await p.run(null, ["查看地图停车标记"]);
+  assert.deepEqual(p.maps, [marker]);
+  assert.ok(!p.actions.includes("找车"));
+  assert.ok(p.actions.includes("确认停在「小区地库」"));
+
+  await p.run({ command: "start", locations: [{ latitude: 41, longitude: -75, name: "商场" }] });
+  const away = await p.run();
+  assert.deepEqual(away.counters, [arrival]);
+  assert.ok(away.labels.includes("商场"));
+  assert.equal(new URL(away.widget.url).searchParams.get("daddr"), "41,-75");
+  await p.run("stop");
+  p.now += 900000;
+  p.gps = () => ({ latitude: 40.0001, longitude: -75, horizontalAccuracy: 6 });
+  await p.run("start");
+  const back = await p.run();
+  assert.deepEqual(back.counters, [p.now]);
+  assert.ok(back.labels.includes(home.name));
+  assert.equal(new URL(back.widget.url).searchParams.get("daddr"), "40,-75");
+});
+
+test("a Maps pin dated before departure cannot restore the previous garage or fill a new stop", async () => {
+  for (const twoSteps of [false, true]) {
+    const p = phone();
+    const home = { id: "home", name: "车库", type: "包月", lat: 40, lon: -75 };
+    p.seed({ active: null, last: null, zones: [home] });
+    const oldPin = ["start", "maps://?ll=40,-75", new Date(p.now).toISOString()];
+    await p.run(oldPin);
+    const previous = p.state().active;
+    p.now += 3600000;
+    await p.run("stop");
+    p.now += 900000;
+    p.gps = () => twoSteps ? null : { latitude: 41, longitude: -75, horizontalAccuracy: 6 };
+    if (twoSteps) await p.run("start");
+    await p.run(oldPin);
+    assert.equal(p.state().active.start, p.now);
+    assert.equal(p.state().last.id, previous.id);
+    if (twoSteps) {
+      assert.equal(p.state().active.place, null);
+      assert.equal((await p.run()).widget.url, "https://maps.apple.com/place?place-id=parked-car");
+      await p.run(["start", "maps://?ll=41,-75", new Date(p.now).toISOString()]);
+    }
+    assert.equal(new URL((await p.run()).widget.url).searchParams.get("daddr"), "41,-75");
+    assert.equal(p.state().active.start, p.now);
+  }
+});
+
+test("a unique monthly garage never overrides the system marker for an old unresolved session", async () => {
   const p = phone();
   const active = { id: "parked", start: p.now - 3600000, place: null, locationIssue: "地图没有返回固定车位" };
   const monthly = { id: "monthly", name: "小区月租地库", type: "包月", lat: 40, lon: -75 };
   const free = { id: "free", name: "公司", type: "免费", lat: 41, lon: -75 };
   p.seed({ active, last: null, zones: [free, monthly] });
   const w = await p.run(null, null, "", "medium");
-  assert.ok(w.labels.includes(monthly.name));
-  assert.ok(w.labels.some(t => t.includes("包月（推定）")));
+  assert.ok(!w.labels.includes(monthly.name));
+  assert.ok(!w.labels.some(t => t.includes("推定")));
   assert.deepEqual(w.counters, [active.start]);
-  assert.equal(new URL(w.widget.url).searchParams.get("daddr"), "40,-75");
+  assert.equal(w.widget.url, "https://maps.apple.com/place?place-id=parked-car");
   assert.ok(w.rows.some(row => row.url === w.widget.url));
-  await p.run(null, ["找车"]);
+  p.query = { syncParking: active.id };
+  await p.run(null, []);
   assert.deepEqual(p.maps, [w.widget.url]);
+  p.query = undefined;
+  await p.run(null, ["关闭"]);
   assert.ok(!p.actions.includes("填写楼层或车位号"));
-  assert.match((await p.run("status")).output, /推定包月停车场 · 小区月租地库/);
+  assert.doesNotMatch((await p.run("status")).output, /小区月租地库|推定/);
   assert.deepEqual(p.state().active, active);
   await p.run("sync\n41\n-75");
   const confirmed = await p.run();
@@ -507,26 +578,27 @@ test("the system-wide marker is never offered for history, a different car, or u
     ["26.0", { active, last: null, rental: { active: null, last: { ...active, end: p.now } } }]
   ]) {
     p.ios = ios;
-    p.seed(garage);
+    p.seed({ ...garage, zones: [{ id: "home", type: "包月", name: "家", lat: 40, lon: -75 }] });
     assert.match((await p.run()).widget.url, /^scriptable:/);
     await p.run(null, ["关闭"]);
     assert.ok(!p.actions.includes("关联地图停车标记") && !p.actions.includes("查看地图停车标记"));
   }
 });
 
-test("ambiguous map pins suggest only the monthly garage supported by the candidates", async () => {
+test("ambiguous map pins can suggest a garage for confirmation but never route to it", async () => {
   const p = phone();
   const a = { id: "a", name: "家", type: "包月", lat: 40, lon: -75 };
   const b = { ...a, id: "b", name: "公司", lat: 41 };
   const pin = lat => ({ lat, lon: -75, source: "shared-pin", coordinateSource: "gps" });
   const session = { id: "current", start: p.now, place: null };
   for (const [lats, expected] of [
-    [[40.0001, 42], "40,-75"], [[40.0001, 41.0001], null], [[42, 43], null]
+    [[40.0001, 42], ["确认停在「家」"]], [[40.0001, 41.0001], []], [[42, 43], []]
   ]) {
     p.seed({ active: { ...session, mapCandidates: lats.map(pin) }, last: null, zones: [a, b] });
     const w = await p.run();
-    assert.equal(new URL(w.widget.url).searchParams.get("daddr"), expected);
-    assert.equal(w.labels.some(t => t.includes("推定")), expected !== null);
+    assert.equal(w.widget.url, "https://maps.apple.com/place?place-id=parked-car");
+    await p.run(null, ["关闭"]);
+    assert.deepEqual(p.actions.filter(action => action.startsWith("确认停在")), expected);
     assert.equal(p.state().active.place, null);
   }
 });
@@ -1132,7 +1204,7 @@ test("a missing fix can be confirmed on save or later from the monthly suggestio
     await p.run(null, ["常用停车地点", "包月停车", immediate ? "车停在这里" : "只保存地点"], ["家", "40,-75"]);
     if (!immediate) {
       assert.deepEqual(p.state().active, active);
-      assert.match((await p.run("status")).output, /推定/);
+      assert.doesNotMatch((await p.run("status")).output, /推定/);
       await p.run(null, ["确认停在「家」"]);
     }
     const s = p.state().active;
