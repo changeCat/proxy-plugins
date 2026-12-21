@@ -545,7 +545,7 @@ function savedParkingZone(state) {
   return session?.zone?.id && state.zones?.find(zone => zone.id === session.zone.id);
 }
 
-// A monthly garage is only a menu suggestion until the driver confirms it.
+// A suggestion is never a navigation target until the driver confirms it.
 function suggestedMonthlyZone(state) {
   const s = state.active;
   if (state.rentalMode !== false || !s || s.zone || s.place) return null;
@@ -561,6 +561,18 @@ function suggestedMonthlyZone(state) {
   }
   const monthly = (state.zones || []).filter(z => z.type === "包月" && mapURL({ place: z }));
   return monthly.length === 1 ? monthly[0] : null;
+}
+
+function widgetMonthlyHint(state) {
+  const { active, last } = state;
+  if (!active || active.auto === false || active.mapCandidates?.length) return null;
+  const garage = suggestedMonthlyZone(state);
+  if (!garage) return null;
+  // A new stop after leaving this garage should not keep showing the departure point.
+  if (last?.zone?.id && last.zone.id === garage.id) return null;
+  const previous = last?.place;
+  if (previous && matchZone([garage], { ...gpsPoint(previous), accuracy: visitAccuracy(previous) })) return null;
+  return garage;
 }
 
 function parkingLinks(state) {
@@ -696,7 +708,8 @@ function widget(state, error) {
   }
   timeRow.addSpacer();
   if (!small) info.addSpacer(4);
-  const parkedLabel = s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
+  const hint = widgetMonthlyHint(state);
+  const parkedLabel = hint ? "包月（推定） · " : s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
   const dateRow = centeredRow(info);
   label(dateRow, s ? parkedLabel + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", small ? 9 : 11, muted);
   dateRow.addSpacer();
@@ -718,7 +731,7 @@ function widget(state, error) {
       marker.tintColor = accent;
       place.addSpacer(3);
     }
-    const placeLabel = [savedParkingZone(state)?.name || s.zone?.name, s.note].filter(Boolean).join(" · ") ||
+    const placeLabel = [savedParkingZone(state)?.name || s.zone?.name || hint?.name, s.note].filter(Boolean).join(" · ") ||
       s.place?.name || (links?.marker ? "查看地图停车标记" : s.place ? "查看停车位置" : missingPlaceText(s));
     label(place, placeLabel, small ? 10 : 12, ink);
     place.addSpacer();
