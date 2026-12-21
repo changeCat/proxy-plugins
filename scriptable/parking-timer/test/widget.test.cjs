@@ -883,6 +883,30 @@ test("every family displays the selected car, with dedicated space in home scree
   }
 });
 
+test("the bottom-right release version stays fixed across parking events and widget refreshes", async () => {
+  const p = phone();
+  const version = (await p.run()).labels.at(-1);
+  assert.match(version, /^\d{14}$/);
+  function checkFooter({ widget, labels }) {
+    assert.deepEqual(widget.items.at(-1).items, ["flex", version]);
+    assert.equal(labels.filter(label => label === version).length, 1);
+  }
+  checkFooter(await p.run());
+  await p.run("start");
+  for (const family of ["small", "medium", "large", "extraLarge"]) {
+    p.now += 60000;
+    const result = await p.run(null, null, "", family);
+    checkFooter(result);
+    assert.equal(result.counters.length, 1);
+    assert.ok(new URL(result.widget.url).searchParams.has("daddr"));
+  }
+  for (const family of ["accessoryInline", "accessoryCircular", "accessoryRectangular"]) {
+    assert.ok(!(await p.run(null, null, "", family)).labels.includes(version));
+  }
+  await p.run("stop");
+  checkFooter(await p.run());
+});
+
 test("the heading, timer and pinned location have flexible space on both sides", async () => {
   const p = phone();
   await p.run("start");

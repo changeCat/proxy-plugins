@@ -3,6 +3,7 @@
 // icon-color: teal; icon-glyph: parking;
 // share-sheet-inputs: url, plain-text;
 
+const releaseVersion = "20261221185158"; // Set by stamp-version.cjs before pushing.
 const fm = FileManager.local();
 const file = fm.joinPath(fm.libraryDirectory(), "parking-timer-v1.json");
 const shortDisconnect = 60000;
@@ -657,8 +658,7 @@ function widget(state, error) {
     if (!circular) w.addText(s ? status + " " + duration(s.start, s.end ?? Date.now()) : status);
     return w;
   }
-  const verticalPad = small ? 9 : medium ? 6 : 14;
-  w.setPadding(verticalPad, 12, verticalPad, 12);
+  w.setPadding(small ? 7 : medium ? 5 : 14, 12, small || medium ? 4 : 8, 12);
   const bg = new LinearGradient();
   bg.colors = [new Color("#E6EFF6"), new Color("#FCFCFD")];
   bg.locations = [0, 1];
@@ -740,6 +740,9 @@ function widget(state, error) {
       if (links.walk || links.pin || links.marker) place.url = links.walk || links.pin || links.marker;
     }
   }
+  const footer = w.addStack();
+  footer.addSpacer();
+  label(footer, releaseVersion, small ? 7 : 8, muted);
   return w;
 }
 
