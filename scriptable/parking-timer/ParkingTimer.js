@@ -3,7 +3,7 @@
 // icon-color: teal; icon-glyph: parking;
 // share-sheet-inputs: url, plain-text;
 
-const releaseVersion = "20261221185158"; // Set by stamp-version.cjs before pushing.
+const releaseVersion = "20261221190844"; // Set by stamp-version.cjs before pushing.
 const fm = FileManager.local();
 const file = fm.joinPath(fm.libraryDirectory(), "parking-timer-v1.json");
 const shortDisconnect = 60000;
@@ -742,7 +742,7 @@ function widget(state, error) {
   }
   const footer = w.addStack();
   footer.addSpacer();
-  label(footer, releaseVersion, small ? 7 : 8, muted);
+  label(footer, "ver: " + releaseVersion, small ? 7 : 8, muted);
   return w;
 }
 

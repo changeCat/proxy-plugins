@@ -886,7 +886,7 @@ test("every family displays the selected car, with dedicated space in home scree
 test("the bottom-right release version stays fixed across parking events and widget refreshes", async () => {
   const p = phone();
   const version = (await p.run()).labels.at(-1);
-  assert.match(version, /^\d{14}$/);
+  assert.match(version, /^ver: \d{14}$/);
   function checkFooter({ widget, labels }) {
     assert.deepEqual(widget.items.at(-1).items, ["flex", version]);
     assert.equal(labels.filter(label => label === version).length, 1);
