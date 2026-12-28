@@ -55,7 +55,7 @@ function phone() {
       Device: { systemVersion: () => options.ios || "26.0" },
       Date: Clock, UUID: { string: () => String(++id) },
       FileManager: { local: () => ({ joinPath: (a,b) => a + "/" + b, libraryDirectory: () => "local", fileExists: k => db.has(k),
-        readString: k => db.get(k), writeString: (k,v) => db.set(k,v), readImage: k => db.get(k),
+        readString: k => db.get(k), writeString: (k,v) => { db.set(k,v); options.onSave?.(JSON.parse(v)); }, readImage: k => db.get(k),
         writeImage: (k,v) => db.set(k,v), remove: k => db.delete(k) }) },
       Timer: { schedule(ms, repeats, callback) { const h = setTimeout(callback, options.timeout ?? ms); return { invalidate: () => clearTimeout(h) }; } },
       Location: { setAccuracyToBest() {}, current: () => options.gps(), reverseGeocode: () => options.address() },
@@ -654,6 +654,108 @@ test("a delayed parked location resolves the existing garage instead of offering
     assert.ok(result.labels.includes("小区车库 · B2"));
     assert.doesNotMatch(result.labels.join(" "), /推定|确认停在/);
     assert.equal(new URL(result.widget.url).searchParams.get("daddr"), "40,-75");
+  }
+});
+
+test("a parkedAt dictionary commits the matched mainland garage on the first write for GPS or map coordinates", async () => {
+  for (const [latitude, longitude] of [
+    ["39.915", "116.404"], ["39.91640428", "116.41024450"], ["39,915", "116,404"], [["39.915"], ["116.404"]],
+  ]) {
+    const p = phone();
+    await p.run(null, ["常用停车地点", "包月停车"], ["家", "39.91640428,116.41024450"]);
+    const parkedAt = new Date(p.now - 120000).toISOString();
+    const writes = [];
+    p.onSave = state => writes.push(state.active);
+    p.gps = () => { throw Error("denied"); };
+    const input = { command: "start", locations: [{ latitude, longitude }], parkedAt };
+    const { output } = await p.run(JSON.stringify(input));
+    assert.match(output, /包月停车 · 家/);
+    assert.deepEqual(writes.map(s => s.zone?.name), ["家"]);
+    assert.equal(p.state().active.start, Date.parse(parkedAt));
+    const w = await p.run();
+    assert.doesNotMatch(w.labels.join(" "), /确认停在|推定/);
+    assert.ok(w.labels.includes("包月停车 · " + parkedAt));
+    const destination = new URL(w.widget.url).searchParams.get("daddr").split(",").map(Number);
+    assert.ok(Math.abs(destination[0] - 39.91640428) < 1e-7);
+    assert.ok(Math.abs(destination[1] - 116.41024450) < 1e-7);
+  }
+});
+
+test("different stalls near a manually saved garage match within the correct coordinate radius", async () => {
+  for (const [latitude, longitude, expected] of [
+    [39.9158, 116.404, true],         // GPS, about 89 m
+    [39.916, 116.404, false],         // GPS, about 111 m
+    [39.91684, 116.4102445, true],    // Maps, about 48 m
+    [39.91688, 116.4102445, false],   // Maps, about 53 m
+  ]) {
+    const p = phone();
+    await p.run(null, ["常用停车地点", "包月停车"], ["家", "39.91640428,116.41024450"]);
+    await p.run({ command: "start", locations: [{ latitude, longitude }], parkedAt: new Date(p.now).toISOString() });
+    const { active } = p.state();
+    assert.equal(active.zone?.name, expected ? "家" : undefined, String(latitude));
+    assert.equal(active.place.lat, latitude);
+    assert.equal(active.place.lon, longitude);
+    assert.equal((await p.run()).labels.some(t => t.startsWith("包月停车")), expected);
+  }
+});
+
+test("nearby map pins choose the nearest garage and cannot override a normal GPS match", async () => {
+  const p = phone();
+  await p.run(null, ["常用停车地点", "包月停车"], ["北区", "39.91640428,116.41024450"]);
+  await p.run(null, ["常用停车地点", "添加常用停车地点", "免费停车"], ["南区", "39.91600,116.41024450"]);
+  const input = { command: "start", locations: [{ latitude: 39.9161, longitude: 116.41024450 }] };
+  await p.run(input);
+  assert.equal(p.state().active.zone.name, "南区");
+  const { zones } = p.state();
+  zones.push({ id: "gps", type: "包月", name: "GPS 车库", lat: 39.9162, lon: 116.41024450, coordinateSource: "gps" });
+  p.seed({ active: null, last: null, zones });
+  await p.run(input);
+  assert.equal(p.state().active.zone.id, "gps");
+  assert.equal(p.state().active.place.coordinateSource, "gps");
+});
+
+test("missing Shortcuts variables can be filled later without re-parking or accepting the old marker", async () => {
+  const p = phone();
+  const home = { id: "home", name: "家", type: "包月", lat: 40, lon: -75 };
+  const last = { id: "before", start: p.now - 900000, end: p.now - 600000 };
+  p.seed({ active: null, last, zones: [home] });
+  p.gps = () => { throw Error("denied"); };
+  const request = (latitude, longitude, time) => p.run({
+    command: "start", locations: [{ latitude, longitude }], parkedAt: new Date(time).toISOString(),
+  });
+  assert.match((await request("", "", p.now)).output, /未读到有效的停车经纬度/);
+  const first = p.state().active;
+  assert.equal(first.place, null);
+  assert.match((await request("40", "-75", last.end)).output, /上次停车结束/);
+  assert.equal(p.state().active.place, null);
+  assert.match((await request("40", "-75", p.now)).output, /包月停车 · 家/);
+  assert.equal(p.state().active.id, first.id);
+  assert.equal(p.state().active.locationIssue, undefined);
+  assert.ok(!(await p.run()).rows.some(row => row.action));
+});
+
+test("Shortcuts coordinate lists automatically match a saved garage with no GPS or confirmation", async () => {
+  const home = { id: "home", name: "小区车库", type: "包月", lat: 40, lon: -75 };
+  for (const input of [
+    ["start", 40, -75], ["start", "40.0001", "-75"], '["start",40,-75]',
+    ["sync", 40, -75], "  sync  \r\n 40.0001 \r\n -75 ", "start\n40.0001,-75",
+    { command: "start", locations: [40, -75] }, { command: "sync", latitude: 40, longitude: -75 },
+  ]) {
+    const p = phone();
+    const active = { id: "current", start: p.now - 3600000, note: "B2", auto: true, place: null };
+    p.seed({ active, last: null, zones: [home] });
+    let fixes = 0;
+    p.gps = () => { fixes++; throw Error("denied"); };
+    const { output } = await p.run(input);
+    assert.equal(p.state().active.zone?.id, home.id, JSON.stringify(input) + ": " + output);
+    assert.equal(p.state().active.start, active.start);
+    assert.equal(p.state().active.note, "B2");
+    assert.equal(fixes, 0);
+    const w = await p.run();
+    assert.ok(w.labels.includes("小区车库 · B2"));
+    assert.ok(w.labels.some(label => label.startsWith("包月停车 · ")));
+    assert.ok(!w.rows.some(row => row.action));
+    assert.equal(new URL(w.widget.url).searchParams.get("daddr"), "40,-75");
   }
 });
 
