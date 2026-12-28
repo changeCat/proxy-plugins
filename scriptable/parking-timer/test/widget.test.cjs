@@ -16,6 +16,7 @@ function phone() {
     const labels = [], counters = [], rows = [], images = [], imageViews = [];
     class Stack {
       items = [];
+      setAction(title, { id }) { this.action = { title, id }; }
       addStack() { const s = new Stack(); rows.push(s); this.items.push(s); return s; }
       addText(s) { this.items.push(s); labels.push(s); return {}; }
       addDate(date) { this.items.push("timer"); return { applyTimerStyle() { counters.push(date.getTime()); }, centerAlignText() {} }; }
@@ -30,6 +31,7 @@ function phone() {
       setPadding() {} centerAlignContent() {} addSpacer(width) { this.items.push(width ?? "flex"); }
       async presentSmall() {}
     }
+    if (options.legacyWidget) delete Stack.prototype.setAction;
     class Alert {
       actions = [];
       addAction(s) { this.actions.push(s); }
@@ -47,7 +49,7 @@ function phone() {
     }
     class Clock extends Date { static now() { return options.now; } }
     await vm.runInNewContext("(async () => {" + code + "})()", {
-      args: { shortcutParameter: param, queryParameters: options.query, ...options.shared }, config: { runsInWidget: param == null && !choices, runsInApp: !!choices && !options.shared, runsInActionExtension: !!options.shared, widgetFamily: family },
+      args: { shortcutParameter: param, queryParameters: options.query, widgetAction: options.widgetAction, ...options.shared }, config: { runsInWidget: param == null && !choices, runsInApp: !!choices && !options.shared, runsInActionExtension: !!options.shared, widgetFamily: family },
       Request: options.Request,
       Image: { fromData: data => data }, Data: { fromBase64String: value => value },
       Device: { systemVersion: () => options.ios || "26.0" },
@@ -539,7 +541,7 @@ test("a Maps pin dated before departure cannot restore the previous garage or fi
   }
 });
 
-test("a return without a fix can show the monthly garage without changing navigation or the timer", async () => {
+test("a return without a fix offers confirmation without guessing the monthly garage or changing navigation", async () => {
   const p = phone();
   const home = { id: "home", name: "小区车库", type: "包月", lat: 40, lon: -75 };
   p.seed({ active: null, last: null, zones: [home] });
@@ -553,11 +555,12 @@ test("a return without a fix can show the monthly garage without changing naviga
   const original = p.state();
   for (const size of ["small", "medium", "large"]) {
     const w = await p.run(null, null, "", size);
-    assert.ok(w.labels.includes(home.name));
-    assert.ok(w.labels.includes("包月（推定） · " + new Date(arrival).toISOString()));
+    assert.ok(w.labels.includes("确认停在「小区车库」"));
+    assert.ok(w.labels.includes("停入 " + new Date(arrival).toISOString()));
+    assert.doesNotMatch(w.labels.join(" "), /推定|包月停车/);
     assert.deepEqual(w.counters, [arrival]);
     assert.equal(w.widget.url, "https://maps.apple.com/place?place-id=parked-car");
-    if (size === "medium") assert.ok(w.rows.some(row => row.url === w.widget.url));
+    assert.ok(w.rows.some(row => row.action?.title === "确认停在「小区车库」"));
   }
   p.now += 26 * 3600000;
   assert.ok((await p.run()).labels.includes("1 天 2 小时"));
@@ -583,15 +586,16 @@ test("a previous garage fix without a zone label still suppresses the departure 
   assert.equal(w.widget.url, "https://maps.apple.com/place?place-id=parked-car");
 });
 
-test("the monthly hint never overrides the system marker for an old unresolved session", async () => {
+test("older Scriptable widgets keep the system marker and never label an unresolved session as monthly", async () => {
   const p = phone();
+  p.legacyWidget = true;
   const active = { id: "parked", start: p.now - 3600000, place: null, locationIssue: "地图没有返回固定车位" };
   const monthly = { id: "monthly", name: "小区月租地库", type: "包月", lat: 40, lon: -75 };
   const free = { id: "free", name: "公司", type: "免费", lat: 41, lon: -75 };
   p.seed({ active, last: null, zones: [free, monthly] });
   const w = await p.run(null, null, "", "medium");
-  assert.ok(w.labels.includes(monthly.name));
-  assert.ok(w.labels.some(t => t.includes("包月（推定）")));
+  assert.ok(w.labels.includes("查看地图停车标记"));
+  assert.doesNotMatch(w.labels.join(" "), /小区月租地库|推定|包月停车/);
   assert.deepEqual(w.counters, [active.start]);
   assert.equal(w.widget.url, "https://maps.apple.com/place?place-id=parked-car");
   assert.ok(w.rows.some(row => row.url === w.widget.url));
@@ -609,6 +613,73 @@ test("the monthly hint never overrides the system marker for an old unresolved s
   assert.ok(!confirmed.labels.some(t => t.includes("推定")));
   assert.equal(p.state().active.zone.id, free.id);
   assert.equal(p.state().active.start, active.start);
+});
+
+test("a transient disconnect failure retries within the same session and matches the garage", async () => {
+  const p = phone();
+  const home = { id: "home", name: "小区车库", type: "包月", lat: 40, lon: -75 };
+  p.seed({ active: null, last: null, zones: [home] });
+  p.timeout = 5;
+  let calls = 0;
+  p.gps = () => {
+    if (++calls === 1) throw Error("unavailable");
+    if (calls === 2) return null;
+    return { latitude: 40.0001, longitude: -75, horizontalAccuracy: 8 };
+  };
+  await p.run("start");
+  const result = await p.run();
+  assert.equal(calls, 3);
+  assert.equal(p.state().active.zone.id, home.id);
+  assert.ok(result.labels.some(label => label.startsWith("包月停车 · ")));
+  assert.ok(result.labels.includes(home.name));
+  assert.doesNotMatch(result.labels.join(" "), /推定|确认停在/);
+  assert.equal(p.state().active.start, p.now);
+});
+
+test("a delayed parked location resolves the existing garage instead of offering confirmation", async () => {
+  for (const input of ["start\n40.0001\n-75", { command: "start", latitude: "40.0001", longitude: "-75" }]) {
+    const p = phone();
+    const home = { id: "home", name: "小区车库", type: "包月", lat: 40, lon: -75 };
+    const active = { id: "current", start: p.now - 360000, auto: true, note: "B2", place: null };
+    p.seed({ active, last: null, zones: [home] });
+    let fixes = 0;
+    p.gps = () => { fixes++; };
+    p.widgetAction = (await p.run()).rows.find(row => row.action).action;
+    assert.match((await p.run(input)).output, /包月停车 · 小区车库/);
+    const result = await p.run();
+    assert.equal(fixes, 0);
+    assert.equal(p.state().active.place.lat, 40.0001);
+    assert.equal(p.state().active.zone.id, home.id);
+    assert.deepEqual(result.counters, [active.start]);
+    assert.ok(result.labels.includes("小区车库 · B2"));
+    assert.doesNotMatch(result.labels.join(" "), /推定|确认停在/);
+    assert.equal(new URL(result.widget.url).searchParams.get("daddr"), "40,-75");
+  }
+});
+
+test("a widget confirmation is bound to the rendered session and respects a later parking fix", async () => {
+  const p = phone();
+  const home = { id: "home", name: "家", type: "包月", lat: 40, lon: -75 };
+  const active = { id: "a", start: p.now - 60000, auto: true, place: null, note: "B1" };
+  const state = { active, last: null, zones: [home] };
+  p.seed(state);
+  p.widgetAction = (await p.run()).rows.find(row => row.action).action;
+  for (const changed of [
+    { ...state, active: { ...active, id: "b" } },
+    { ...state, zones: [{ ...home, lat: 42 }] },
+    { ...state, active: { ...active, place: { lat: 41, lon: -75, accuracy: 8 } } },
+  ]) {
+    p.seed(changed);
+    await p.run();
+    assert.deepEqual(p.state(), changed);
+  }
+  p.seed(state);
+  const result = await p.run();
+  assert.ok(result.labels.includes("家 · B1"));
+  assert.ok(result.labels.some(label => label.startsWith("包月停车 · ")));
+  assert.equal(p.state().active.start, active.start);
+  assert.equal(p.state().active.zone.id, home.id);
+  assert.equal(new URL(result.widget.url).searchParams.get("daddr"), "40,-75");
 });
 
 test("the system-wide marker is never offered for history, a different car, or unsupported iOS", async () => {
@@ -687,9 +758,16 @@ test("an existing Maps URL automation can use explicit parked-car coordinates to
   const marker = "https://maps.apple.com/place?place-id=parked-car&ll=35,-70";
   await p.run(["start", marker]);
   assert.equal(p.state().active.place, null);
-  await p.run(["start", marker + "&coordinate=40.0001,-75"]);
-  assert.deepEqual(p.state().active.zone, zone);
-  assert.equal(p.state().active.start, start);
+  for (const key of ["coordinate", "q"]) {
+    p.seed({ active: { id: "old", start, place: null }, last: null, zones: [zone] });
+    await p.run(["start", marker + "&" + key + "=40.0001%2C-75"]);
+    assert.deepEqual(p.state().active.zone, zone);
+    assert.equal(p.state().active.start, start);
+    const w = await p.run();
+    assert.ok(w.labels.some(t => t.startsWith("包月停车 · ")));
+    assert.ok(w.labels.includes(zone.name));
+    assert.doesNotMatch(w.labels.join(" "), /推定|确认停在/);
+  }
 });
 
 test("a widget refresh recognizes a garage saved after the original fix without locating the phone", async () => {

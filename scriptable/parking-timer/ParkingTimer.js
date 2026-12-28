@@ -3,7 +3,7 @@
 // icon-color: teal; icon-glyph: parking;
 // share-sheet-inputs: url, plain-text;
 
-const releaseVersion = "20261221190844"; // Set by stamp-version.cjs before pushing.
+const releaseVersion = "20261228133554"; // Set by stamp-version.cjs before pushing.
 const fm = FileManager.local();
 const file = fm.joinPath(fm.libraryDirectory(), "parking-timer-v1.json");
 const shortDisconnect = 60000;
@@ -251,19 +251,31 @@ function updatePlace(id, place, issue) {
   return true;
 }
 
-async function samplePlace(budget = config.runsInApp ? 30000 : 7000) {
+async function samplePlace({ budget = config.runsInApp ? 30000 : 7000, retryMissing = false } = {}) {
   const deadline = Date.now() + budget;
+  const denied = /denied|not authorized|未授权|拒绝/i;
   let best, issue;
   try {
     Location.setAccuracyToBest();
     for (let i = 0; i < 3; i++) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) { issue = "定位超时"; break; }
-      const fix = await bounded(remaining, () => Location.current());
+      let fix;
+      try {
+        fix = await bounded(remaining, () => Location.current());
+      } catch (error) {
+        if (!retryMissing || denied.test(String(error))) throw error;
+        issue = "系统定位暂不可用";
+      }
       if (fix === timedOut) { issue = "定位超时"; break; }
       if (!fix || !Number.isFinite(fix.latitude) || Math.abs(fix.latitude) > 90 ||
           !Number.isFinite(fix.longitude) || Math.abs(fix.longitude) > 180 ||
-          fix.horizontalAccuracy < 0) { issue = "未取得有效坐标"; break; }
+          fix.horizontalAccuracy < 0) {
+        issue ||= "未取得有效坐标";
+        if (!retryMissing || best || i === 2 || Date.now() + 800 >= deadline) break;
+        await new Promise(resolve => Timer.schedule(800, false, resolve));
+        continue;
+      }
       const accuracy = Number.isFinite(fix.horizontalAccuracy) ? fix.horizontalAccuracy : null;
       if (!best || (accuracy ?? Infinity) < (best.accuracy ?? Infinity)) {
         best = { lat: fix.latitude, lon: fix.longitude, accuracy };
@@ -272,13 +284,13 @@ async function samplePlace(budget = config.runsInApp ? 30000 : 7000) {
       await new Promise(resolve => Timer.schedule(800, false, resolve));
     }
   } catch (e) {
-    issue = /denied|not authorized|未授权|拒绝/i.test(String(e)) ? "定位权限被拒绝" : "系统定位暂不可用";
+    issue = denied.test(String(e)) ? "定位权限被拒绝" : "系统定位暂不可用";
   }
-  return { place: best, issue };
+  return { place: best, issue: best ? undefined : issue };
 }
 
 async function locate(id, visit, source) {
-  const { place, issue } = await samplePlace();
+  const { place, issue } = await samplePlace({ retryMissing: source === "disconnect-gps" });
   if (place && source) place.source = source;
   if (visit && restoreAfterVisit(readState(), id, visit, place)) return;
   if (!place) { updatePlace(id, null, issue); return issue; }
@@ -416,7 +428,7 @@ async function start(auto, locations, parkedAt) {
     if (overlap != null) pins = [];
     let place = pins[0];
     if (pins.length > 1) {
-      const fix = (await samplePlace()).place;
+      const fix = (await samplePlace({ retryMissing: true })).place;
       place = nearestPin(pins, fix);
       if (!place && visitAccuracy(fix) <= zoneRadius) place = { ...fix, source: "disconnect-gps" };
     }
@@ -467,7 +479,7 @@ async function stop(auto, namedVehicle = false) {
   // The driver is back at the car. Close the timer before requesting the fix,
   // so GPS latency or a subsequent disconnect cannot move the checkout time.
   const fixBudget = 2500;
-  const { place } = await samplePlace(fixBudget);
+  const { place } = await samplePlace({ budget: fixBudget });
   const latest = readState();
   const last = latest.last;
   if (latest.active || latest.ownedId !== state.ownedId || latest.rentalMode !== state.rentalMode ||
@@ -564,7 +576,7 @@ function suggestedMonthlyZone(state) {
   return monthly.length === 1 ? monthly[0] : null;
 }
 
-function widgetMonthlyHint(state) {
+function widgetMonthlyChoice(state) {
   const { active, last } = state;
   if (!active || active.auto === false || active.mapCandidates?.length) return null;
   const garage = suggestedMonthlyZone(state);
@@ -574,6 +586,12 @@ function widgetMonthlyHint(state) {
   const previous = last?.place;
   if (previous && matchZone([garage], { ...gpsPoint(previous), accuracy: visitAccuracy(previous) })) return null;
   return garage;
+}
+
+// Bind the tap to the rendered car, session and garage. A cached widget must
+// never confirm a new parking session or override a later Maps fix.
+function confirmationId(state, garage) {
+  return JSON.stringify(["confirm", state.ownedId, state.active.id, garage.id, garage.lat, garage.lon]);
 }
 
 function parkingLinks(state) {
@@ -708,8 +726,7 @@ function widget(state, error) {
   }
   timeRow.addSpacer();
   if (!small) info.addSpacer(4);
-  const hint = widgetMonthlyHint(state);
-  const parkedLabel = hint ? "包月（推定） · " : s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
+  const parkedLabel = s?.zone?.type ? s.zone.type + "停车 · " : "停入 ";
   const dateRow = centeredRow(info);
   label(dateRow, s ? parkedLabel + dateText(s.start) : error ? "点此重新查看" : "等待 CarPlay 断开", small ? 9 : 11, muted);
   dateRow.addSpacer();
@@ -731,11 +748,17 @@ function widget(state, error) {
       marker.tintColor = accent;
       place.addSpacer(3);
     }
-    const placeLabel = [savedParkingZone(state)?.name || s.zone?.name || hint?.name, s.note].filter(Boolean).join(" · ") ||
+    const placeLabel = [savedParkingZone(state)?.name || s.zone?.name, s.note].filter(Boolean).join(" · ") ||
       s.place?.name || (links?.marker ? "查看地图停车标记" : s.place ? "查看停车位置" : missingPlaceText(s));
-    label(place, placeLabel, small ? 10 : 12, ink);
+    const garage = widgetMonthlyChoice(state);
+    const confirm = garage && typeof place.setAction === "function" && parseInt(Device.systemVersion(), 10) >= 17;
+    if (confirm) {
+      const title = "确认停在「" + garage.name + "」";
+      label(place, [title, s.note].filter(Boolean).join(" · "), small ? 10 : 12, accent, true);
+      place.setAction(title, { id: confirmationId(state, garage) });
+    } else label(place, placeLabel, small ? 10 : 12, ink);
     place.addSpacer();
-    if (config.widgetFamily === "medium") {
+    if (!confirm && config.widgetFamily === "medium") {
       const links = parkingLinks(state);
       if (links.walk || links.pin || links.marker) place.url = links.walk || links.pin || links.marker;
     }
@@ -919,9 +942,10 @@ async function sharedPin(url, coordinateSource) {
     catch (_) { return null; }
   }
   if (params.has("saddr") || params.has("daddr")) return null;
-  if (params.get("place-id") === "parked-car" && !params.get("coordinate")) return null;
-  // When q specifies coordinates, ll may only describe the map's viewport.
-  const value = params.get("coordinate") || (coordinates.test(params.get("q")) ? params.get("q") : params.get("ll"));
+  // A dynamic marker can carry an explicit point, but ll alone may be the viewport.
+  const point = params.get("coordinate") || (coordinates.test(params.get("q")) ? params.get("q") : null);
+  if (!point && params.get("place-id") === "parked-car") return null;
+  const value = point || params.get("ll");
   const place = mapCoordinates(value, coordinateSource);
   if (place && params.get("name")) place.name = params.get("name").trim().slice(0, 60);
   return place;
@@ -1217,6 +1241,11 @@ async function menu(state) {
 
 async function main() {
   const param = args.shortcutParameter;
+  if (config.runsInWidget && args.widgetAction?.id) {
+    const state = readState();
+    const garage = widgetMonthlyChoice(state);
+    if (garage && args.widgetAction.id === confirmationId(state, garage)) recordParking(state, garage, null, true);
+  }
   if (config.runsInApp && args.queryParameters?.syncParking) {
     // iOS may still be showing a widget rendered by the previous script.
     const state = readState();
@@ -1245,11 +1274,22 @@ async function main() {
         }
         switchVehicle(garage, false, car.id);
       }
+      const locations = input.locations ?? (input.latitude != null && input.longitude != null ? input : undefined);
       Script.setShortcutOutput(input.command === "stop" ? await stop(true, input.vehicle !== undefined) :
-        await start(true, input.locations, input.parkedAt));
+        await start(true, locations, input.parkedAt));
       return;
     }
     const values = Array.isArray(input) ? input : input == null ? [] : [input];
+    // Accept the parked location's latitude and longitude directly, without
+    // converting them into a Maps URL that may only contain a dynamic ID.
+    if (typeof input === "string" && /^start\r?\n/i.test(input)) {
+      const [, lat, lon, date, ...extra] = input.trim().split(/\r?\n/);
+      const latitude = lat?.trim().replace(",", "."), longitude = lon?.trim().replace(",", ".");
+      if (!extra.length && latitude && longitude && Number.isFinite(Number(latitude)) && Number.isFinite(Number(longitude))) {
+        Script.setShortcutOutput(await start(true, { latitude, longitude }, date));
+        return;
+      }
+    }
     if (typeof input === "string" && /^sync\r?\n/.test(input)) {
       Script.setShortcutOutput(await associateMapMarker(readState(), input.replace(/^sync\r?\n/, "")));
       return;
