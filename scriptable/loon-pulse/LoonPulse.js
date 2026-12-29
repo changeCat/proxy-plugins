@@ -5,7 +5,7 @@
 // 在 Scriptable 中首次运行，输入本机 Loon MCP 端口和令牌。
 // 点击组件进入菜单，查看最新数据、重新测速或打开 Loon。
 // 仅连接 IPv4 回环地址，令牌单独存放在 Keychain。不会改写 Loon 设置。
-const releaseVersion = "20261229182744"; // 由 stamp-version.cjs 发布时更新
+const releaseVersion = "20261229183312"; // 由 stamp-version.cjs 发布时更新
 const KEY = "LoonPulse.v1.";
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.libraryDirectory(), KEY + "stats.json");
@@ -22,6 +22,14 @@ function size(bytes,compact=false) {
   while(n>=1024 && i<5){i++;n/=1024;}
   const unit=(compact?["B","K","M","G","T","P"]:["B","KB","MB","GB","TB","PB"])[i];
   return Number(n.toFixed(i===0||n>=100?0:1))+(compact?"":" ")+unit;
+}
+// 本次连接的两项用量各自选择单位。小于 0.1 MB 的非零读数仍与零区分。
+function sessionSize(bytes) {
+  if(!Number.isFinite(bytes)||bytes<0)return "—";
+  const mb=bytes/1048576;
+  if(mb>0 && mb<.1)return "<0.1MB";
+  const gb=mb>=1024, value=gb?mb/1024:mb;
+  return Number(value.toFixed(value<100?1:0))+(gb?"GB":"MB");
 }
 // 按隧道启动时间区分会话。跨月仍在线时，以新月第一笔读数建立基线。
 function accumulate(last,s,now) {
@@ -149,24 +157,23 @@ function model(record,issue) {
   const {stats:t,path,test,mode}=record;
   if(!t)return {
     node:issue==="设置"?"点按配置 Loon MCP":"点按检查 MCP 连接",mode:"等待连接",
-    online:false,status:issue||"离线",month:"—",usage:"本月已用",since:"暂无记录",period:"本月已用",
-    share:null,md:"—",mp:"—",sd:"—",sp:"—",session:"—",latency:"—",hint:"暂无数据",
+    online:false,status:issue||"离线",month:"—",usage:"本月已用",
+    share:null,md:"—",mp:"—",sd:"—",sp:"—",latency:"—",hint:"暂无数据",
     time:"未更新",shortTime:"未更新"
   };
   const total=t.md+t.mp;
-  const start=new Date(t.from), old=new Date(t.at), today=new Date();
+  const old=new Date(t.at), today=new Date();
   const sameMonth=old.getFullYear()===today.getFullYear() && old.getMonth()===today.getMonth();
   const usage=sameMonth?"本月已用":(old.getMonth()+1)+"月已用";
-  const since=(start.getMonth()+1)+"/"+start.getDate()+" 起";
   const date=(old.getMonth()+1)+"/"+old.getDate();
   const shortTime=old.toDateString()===today.toDateString()?clock(t.at):date;
   const time=issue?"缓存 "+(shortTime===date?date+" ":"")+clock(t.at):"更新 "+clock(t.at);
   const valid=path.node&&test&&path.node===test.node;
   const ok=valid&&test.ms!=null;
   return {node:path.label,mode:({rule:"自动分流",direct:"全局直连",proxy:"全局代理"})[mode]||"未知模式",
-    online:!issue,status:issue||"正常",month:size(total),usage,since,period:usage+" · "+since,
+    online:!issue,status:issue||"正常",month:size(total),usage,
     share:total?t.md/total:null,md:size(t.md,true),mp:size(t.mp,true),
-    sd:size(t.a,true),sp:size(t.b,true),session:size(t.a+t.b),
+    sd:sessionSize(t.a),sp:sessionSize(t.b),
     latency:ok?test.ms+" ms":path.node?"未测得":"—",
     hint:ok?"测速于 "+clock(test.at):path.node?"点按重测":"无测速节点",time,shortTime};
 }
@@ -316,10 +323,10 @@ function widget(d,family) {
     outer.addSpacer();
     try {chart.backgroundImage=arcImage(width,d.share);}
     catch(_) {bar(chart,5);}
-    // 弧顶内侧更窄，日期和读数分别留出安全边距。
+    // 弧顶内侧更窄，标题和读数分别留出安全边距。
     chart.addSpacer();
     if(large){
-      center(chart,d.period,narrow?12:13.5,label,false,.88);
+      center(chart,d.usage,narrow?14:15,label,false,.88);
       chart.addSpacer(2);
     }
     const number=row(chart);
@@ -336,24 +343,40 @@ function widget(d,family) {
     text(line,title,px,color);line.addSpacer(5);
     text(line,amount,px,white,true,.84);
   }
+  function sessionSplit(parent) {
+    const titles=row(parent);
+    if(large)titles.setPadding(10,0,0,0);
+    const fontSize=large?12.5:11.5;
+    text(titles,"本次直连",fontSize,label);
+    titles.addSpacer();
+    text(titles,"本次代理",fontSize,label);
+    parent.addSpacer(large?5:2);
+    const values=row(parent);
+    const px=(small?14:15)-(narrow?1:0);
+    text(values,d.sd,px,cyan,true,.8);
+    values.addSpacer(3);values.addSpacer();
+    text(values,"/",px-1,muted);
+    values.addSpacer();values.addSpacer(3);
+    text(values,d.sp,px,pink,true,.8);
+  }
   if(small) {
     header(w);
     w.addSpacer(4);
     node(w,narrow?8.5:9.4,13.5);
     w.addSpacer();
-    const usage=row(w),caption=column(usage);
-    text(caption,d.usage,12.5,label);
-    caption.addSpacer(1);text(caption,d.since,10.5,muted);
+    const usage=row(w);
+    text(usage,d.usage,narrow?12:12.5,label,false,.83);
     usage.addSpacer(4);usage.addSpacer();
-    text(usage,d.month,narrow?19:21,cyan,true,.73);
+    const monthlySize=(narrow?19:21)-(d.month.length>7?2:0);
+    text(usage,d.month,monthlySize,cyan,true,.73);
     w.addSpacer(5);bar(w,5);w.addSpacer(6);
-    pair(w,"本次连接",d.session,12.5,15);
+    sessionSplit(w);
   }else if(!large){
     const body=row(w);
     const left=column(body);
     const width=narrow?114:130;
     left.size=new Size(width,0);
-    center(left,d.period,12,label,false,.87);
+    center(left,d.usage,13,label,false,.87);
     left.addSpacer(narrow?1:3);
     gauge(left,width-4);
     left.addSpacer(narrow?1:3);
@@ -366,12 +389,12 @@ function widget(d,family) {
     body.addSpacer();
     const right=column(body);
     right.size=new Size(narrow?132:151,0);
-    header(right);right.addSpacer(8);
+    header(right);right.addSpacer(narrow?4:6);
     node(right,narrow?9:10,14);
-    right.addSpacer(11);
+    right.addSpacer(narrow?4:7);
     pair(right,"延迟",d.latency,13,18,cyan);
-    right.addSpacer(6);
-    pair(right,"本次连接",d.session,13,narrow?15:16);
+    right.addSpacer(narrow?5:8);
+    sessionSplit(right);
   }else{
     header(w);w.addSpacer();
     gauge(w,narrow?194:218);
@@ -382,22 +405,22 @@ function widget(d,family) {
     keys.addSpacer();key(keys,"代理",d.mp,pink,16);keys.addSpacer();
     w.addSpacer();
     const cards=row(w);
-    function card(title,value) {
+    function card() {
       const s=column(cards);
       s.setPadding(8,10,8,10);s.cornerRadius=15;
       s.backgroundColor=new Color("#152137");
       s.borderColor=new Color("#293F55");s.borderWidth=.7;
-      const head=row(s);text(head,title,13,label);head.addSpacer();
-      s.addSpacer(2);text(s,value,narrow?21:23,cyan,true,.82);
-      s.addSpacer(2);return s;
+      return s;
     }
-    const latency=card("节点延迟",d.latency);
+    const latency=card();
+    const head=row(latency);text(head,"节点延迟",13,label);head.addSpacer();
+    latency.addSpacer(2);text(latency,d.latency,narrow?21:23,cyan,true,.82);
+    latency.addSpacer(2);
     text(latency,d.hint,11.5,muted);
     cards.addSpacer(9);
-    const session=card("本次连接用量",d.session);
-    const detail=row(session);
-    text(detail,"直连 "+d.sd,narrow?10.5:11.5,cyan,false,.8);
-    detail.addSpacer(4);detail.addSpacer();text(detail,"代理 "+d.sp,narrow?10.5:11.5,pink,false,.8);
+    const session=card();
+    sessionSplit(session);
+    session.addSpacer(narrow?10:12);
   }
   w.addSpacer();
   const footer=row(w);
@@ -414,7 +437,7 @@ async function main(){
       if(!await setup())return;
     }else{
       const a=new Alert();a.title="Loon Pulse";
-      a.message="本月已用为起算日以来 Loon 记录的直连和代理流量，包含上传和下载。每月重计，可能漏计两次刷新间结束的连接。\n\n本次连接为当前隧道启动以来的用量。套餐余额请以服务商为准。";
+      a.message="本月已用合计本月记录到的直连和代理流量，包含上传和下载。每月重计，可能漏计两次刷新间结束的连接。\n\n本次连接的用量按直连 / 代理排列，重新连接后重计。";
       for(const item of ["刷新并预览","重新测速并预览","连接与策略组","打开 Loon","预览小号","预览中号","预览大号"])a.addAction(item);
       a.addCancelAction("取消");
       const choice=await a.presentSheet();

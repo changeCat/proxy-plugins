@@ -9,7 +9,7 @@ const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 // 仅装载脚本函数，测试不会调用 Scriptable 的桌面入口或真实网络。
 const api = new AsyncFunction("FileManager", "config",
   source.slice(0, source.lastIndexOf("await main();")) +
-  "\nreturn { accumulate, model, decode, route, latency, size };"
+  "\nreturn { accumulate, model, decode, route, latency, size, sessionSize };"
 )({ local: () => ({ libraryDirectory: () => "", joinPath: () => "cache" }) }, {});
 
 test("安装包与源码一致", () => {
@@ -82,15 +82,29 @@ function renderAPI(width, mock) {
     "\nconnection=()=>mock; return {widget,collect,model,releaseVersion};")(...Object.values(env), mock);
 }
 
-test("本月已用合计直连和代理，标明起算日，本次连接单独显示", async () => {
+test("本次直连、代理分别使用 MB 或 GB", async () => {
+  const { sessionSize } = await api;
+  const mb = 1024 ** 2;
+  assert.equal(sessionSize(0), "0MB");
+  assert.equal(sessionSize(32), "<0.1MB");
+  assert.equal(sessionSize(24.6 * mb), "24.6MB");
+  assert.equal(sessionSize(437 * mb), "437MB");
+  assert.equal(sessionSize(1024 * mb), "1GB");
+  assert.equal(sessionSize(1536 * mb), "1.5GB");
+  assert.equal(sessionSize(undefined), "—");
+});
+
+test("本月合计与本次连接的直连、代理用量分开显示", async () => {
   const { model } = await api;
   const now = new Date(), from = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  const stats = {from,at:+now,md:3*1024,mp:1024,a:100,b:200};
+  const mb=1024**2;
+  const stats = {from,at:+now,md:3*1024*mb,mp:1024*mb,a:1536*mb,b:24.6*mb};
   const d = model({stats,path:{label:"示例"},mode:"rule"},"");
-  assert.equal(d.period,"本月已用 · "+(now.getMonth()+1)+"/1 起");
+  assert.equal(d.usage,"本月已用");
   assert.equal(d.share,.75);
-  assert.equal(d.month,"4 KB");
-  assert.equal(d.session,"300 B");
+  assert.equal(d.month,"4 GB");
+  assert.equal(d.sd,"1.5GB");
+  assert.equal(d.sp,"24.6MB");
   const cached = model({stats:{...stats,at:from-1,from:from-5000},path:{label:"测试"}},"离线");
   assert.equal(cached.usage, (new Date(from-1).getMonth()+1)+"月已用");
   assert.match(cached.time,/缓存/);
@@ -117,17 +131,20 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
   for (const width of [375,390]) {
     const {widget,releaseVersion} = await renderAPI(width);
     for (const family of ["small","medium","large"]) {
-      const tree = widget({...d,session:"402 MB"},family);
+      const tree = widget({...d,sd:"437MB",sp:"24.6MB"},family);
       const nodes = flatten(tree);
       const text = nodes.filter(n=>n.font);
       const labels = text.map(n=>n.value);
       assert.ok(labels.includes("ver: "+releaseVersion));
       assert.ok(labels.includes(d.month) && labels.includes(d.latency));
-      assert.ok(labels.includes("402 MB"));
+      const slash = labels.indexOf("/");
+      assert.deepEqual(labels.slice(slash-1,slash+2),["437MB","/","24.6MB"]);
+      assert.equal(text[slash-1].textColor.hex,"#46EAFC");
+      assert.equal(text[slash+1].textColor.hex,"#F39AFF");
       assert.ok(labels.some(s=>s.endsWith("…39")));
       assert.match(labels.join(" "),/本月已用/);
-      assert.match(labels.join(" "),/本次连接/);
-      assert.ok(labels.some(s=>s.includes(d.since)));
+      assert.ok(labels.includes("本次直连") && labels.includes("本次代理"));
+      assert.doesNotMatch(labels.join(" "),/起|本次连接|462 ?MB/);
       assert.doesNotMatch(labels.join(" "),/LOON_|脚本|复写|MITM/);
       assert.ok(text.every(t=>t.lineLimit===1 && t.font.weight>=600));
       assert.equal(tree.backgroundImage,undefined);
