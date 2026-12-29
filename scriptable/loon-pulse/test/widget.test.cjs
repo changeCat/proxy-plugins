@@ -146,6 +146,10 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
       assert.equal(labels.filter(s=>s==="1.6GB").length,1);
       assert.doesNotMatch(labels.join(" "),/本次|连接用量/);
       if (family==="small") {
+        const index=tree.children.findIndex(n=>n.value?.endsWith("…39"));
+        assert.ok(index>0);
+        assert.equal(tree.children[index-1].gap,null);
+        assert.equal(tree.children[index+1].gap,null);
         const slash = labels.indexOf("/");
         assert.deepEqual(labels.slice(slash-1,slash+2),["20.6GB","/","1.6GB"]);
         assert.equal(text[slash-1].textColor.hex,"#46EAFC");
