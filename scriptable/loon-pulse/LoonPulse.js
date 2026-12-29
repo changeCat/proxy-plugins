@@ -5,7 +5,7 @@
 // 在 Scriptable 中首次运行，输入本机 Loon MCP 端口和令牌。
 // 点击组件进入菜单，查看最新数据、重新测速或打开 Loon。
 // 仅连接 IPv4 回环地址，令牌单独存放在 Keychain。不会改写 Loon 设置。
-const releaseVersion = "20261229183312"; // 由 stamp-version.cjs 发布时更新
+const releaseVersion = "20261229184014"; // 由 stamp-version.cjs 发布时更新
 const KEY = "LoonPulse.v1.";
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.libraryDirectory(), KEY + "stats.json");
@@ -16,15 +16,15 @@ const clock = t => pad(new Date(t).getHours())+":"+pad(new Date(t).getMinutes())
 function cached() {
   try { return JSON.parse(fm.readString(cachePath)) || {}; } catch (_) { return {}; }
 }
-function size(bytes,compact=false) {
+function size(bytes) {
   if(!Number.isFinite(bytes))return "—";
   let n=bytes,i=0;
   while(n>=1024 && i<5){i++;n/=1024;}
-  const unit=(compact?["B","K","M","G","T","P"]:["B","KB","MB","GB","TB","PB"])[i];
-  return Number(n.toFixed(i===0||n>=100?0:1))+(compact?"":" ")+unit;
+  const unit=["B","KB","MB","GB","TB","PB"][i];
+  return Number(n.toFixed(i===0||n>=100?0:1))+" "+unit;
 }
-// 本次连接的两项用量各自选择单位。小于 0.1 MB 的非零读数仍与零区分。
-function sessionSize(bytes) {
+// 本月直连和代理分别选择单位。小于 0.1 MB 的非零读数仍与零区分。
+function monthlySize(bytes) {
   if(!Number.isFinite(bytes)||bytes<0)return "—";
   const mb=bytes/1048576;
   if(mb>0 && mb<.1)return "<0.1MB";
@@ -158,7 +158,7 @@ function model(record,issue) {
   if(!t)return {
     node:issue==="设置"?"点按配置 Loon MCP":"点按检查 MCP 连接",mode:"等待连接",
     online:false,status:issue||"离线",month:"—",usage:"本月已用",
-    share:null,md:"—",mp:"—",sd:"—",sp:"—",latency:"—",hint:"暂无数据",
+    share:null,md:"—",mp:"—",latency:"—",hint:"暂无数据",
     time:"未更新",shortTime:"未更新"
   };
   const total=t.md+t.mp;
@@ -172,8 +172,7 @@ function model(record,issue) {
   const ok=valid&&test.ms!=null;
   return {node:path.label,mode:({rule:"自动分流",direct:"全局直连",proxy:"全局代理"})[mode]||"未知模式",
     online:!issue,status:issue||"正常",month:size(total),usage,
-    share:total?t.md/total:null,md:size(t.md,true),mp:size(t.mp,true),
-    sd:sessionSize(t.a),sp:sessionSize(t.b),
+    share:total?t.md/total:null,md:monthlySize(t.md),mp:monthlySize(t.mp),
     latency:ok?test.ms+" ms":path.node?"未测得":"—",
     hint:ok?"测速于 "+clock(test.at):path.node?"点按重测":"无测速节点",time,shortTime};
 }
@@ -343,21 +342,19 @@ function widget(d,family) {
     text(line,title,px,color);line.addSpacer(5);
     text(line,amount,px,white,true,.84);
   }
-  function sessionSplit(parent) {
+  function monthlySplit(parent) {
     const titles=row(parent);
-    if(large)titles.setPadding(10,0,0,0);
-    const fontSize=large?12.5:11.5;
-    text(titles,"本次直连",fontSize,label);
+    text(titles,"直连",12.5,label);
     titles.addSpacer();
-    text(titles,"本次代理",fontSize,label);
-    parent.addSpacer(large?5:2);
+    text(titles,"代理",12.5,label);
+    parent.addSpacer(2);
     const values=row(parent);
-    const px=(small?14:15)-(narrow?1:0);
-    text(values,d.sd,px,cyan,true,.8);
+    const px=narrow?13:14;
+    text(values,d.md,px,cyan,true,.8);
     values.addSpacer(3);values.addSpacer();
     text(values,"/",px-1,muted);
     values.addSpacer();values.addSpacer(3);
-    text(values,d.sp,px,pink,true,.8);
+    text(values,d.mp,px,pink,true,.8);
   }
   if(small) {
     header(w);
@@ -367,10 +364,10 @@ function widget(d,family) {
     const usage=row(w);
     text(usage,d.usage,narrow?12:12.5,label,false,.83);
     usage.addSpacer(4);usage.addSpacer();
-    const monthlySize=(narrow?19:21)-(d.month.length>7?2:0);
-    text(usage,d.month,monthlySize,cyan,true,.73);
+    const totalFont=(narrow?19:21)-(d.month.length>7?2:0);
+    text(usage,d.month,totalFont,cyan,true,.73);
     w.addSpacer(5);bar(w,5);w.addSpacer(6);
-    sessionSplit(w);
+    monthlySplit(w);
   }else if(!large){
     const body=row(w);
     const left=column(body);
@@ -389,12 +386,12 @@ function widget(d,family) {
     body.addSpacer();
     const right=column(body);
     right.size=new Size(narrow?132:151,0);
-    header(right);right.addSpacer(narrow?4:6);
+    header(right);right.addSpacer(narrow?11:14);
     node(right,narrow?9:10,14);
-    right.addSpacer(narrow?4:7);
-    pair(right,"延迟",d.latency,13,18,cyan);
-    right.addSpacer(narrow?5:8);
-    sessionSplit(right);
+    right.addSpacer(narrow?11:15);
+    pair(right,"节点延迟",d.latency,13,narrow?17:19,cyan);
+    right.addSpacer(3);
+    text(right,d.hint,11.5,muted);
   }else{
     header(w);w.addSpacer();
     gauge(w,narrow?194:218);
@@ -404,23 +401,15 @@ function widget(d,family) {
     keys.addSpacer();key(keys,"直连",d.md,cyan,16);
     keys.addSpacer();key(keys,"代理",d.mp,pink,16);keys.addSpacer();
     w.addSpacer();
-    const cards=row(w);
-    function card() {
-      const s=column(cards);
-      s.setPadding(8,10,8,10);s.cornerRadius=15;
-      s.backgroundColor=new Color("#152137");
-      s.borderColor=new Color("#293F55");s.borderWidth=.7;
-      return s;
-    }
-    const latency=card();
-    const head=row(latency);text(head,"节点延迟",13,label);head.addSpacer();
-    latency.addSpacer(2);text(latency,d.latency,narrow?21:23,cyan,true,.82);
-    latency.addSpacer(2);
-    text(latency,d.hint,11.5,muted);
-    cards.addSpacer(9);
-    const session=card();
-    sessionSplit(session);
-    session.addSpacer(narrow?10:12);
+    const latency=row(w);
+    latency.setPadding(10,15,10,15);latency.cornerRadius=15;
+    latency.backgroundColor=new Color("#152137");
+    latency.borderColor=new Color("#293F55");latency.borderWidth=.7;
+    const details=column(latency);
+    text(details,"节点延迟",14,label);
+    details.addSpacer(3);text(details,d.hint,11.5,muted);
+    latency.addSpacer();
+    text(latency,d.latency,narrow?23:25,cyan,true,.82);
   }
   w.addSpacer();
   const footer=row(w);
@@ -437,7 +426,7 @@ async function main(){
       if(!await setup())return;
     }else{
       const a=new Alert();a.title="Loon Pulse";
-      a.message="本月已用合计本月记录到的直连和代理流量，包含上传和下载。每月重计，可能漏计两次刷新间结束的连接。\n\n本次连接的用量按直连 / 代理排列，重新连接后重计。";
+      a.message="本月已用为本月记录到的直连和代理流量之和，包含上传和下载。每月重计，可能漏计两次刷新间结束的连接。";
       for(const item of ["刷新并预览","重新测速并预览","连接与策略组","打开 Loon","预览小号","预览中号","预览大号"])a.addAction(item);
       a.addCancelAction("取消");
       const choice=await a.presentSheet();
