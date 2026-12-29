@@ -77,7 +77,7 @@ test("三个尺寸独立绘制，显示发布版本，不请求旧开关", async
   const calls = [];
   const main = source.slice(0, source.lastIndexOf("await main();"));
   const build = new AsyncFunction("FileManager", "config", "Keychain", "mock",
-    main + "\nconnection = () => mock; return { collect, paint, model, familyFor, releaseVersion };");
+    main + "\nconnection = () => mock; return { collect, paint, model, familyFor, releaseVersion, smallLabels };");
   const mock = {
     init: async () => {},
     async call(name) {
@@ -100,18 +100,29 @@ test("三个尺寸独立绘制，显示发布版本，不请求旧开关", async
   assert.match(functions.releaseVersion, /^\d{14}$/);
   const render = new Function("document", "return (" + functions.paint.toString() + ")");
   for (const [family,w,h] of [["small",158,158],["medium",338,158],["large",338,354]]) {
-    const labels = [];
+    const labels = [], points = new Map(), bars = [];
     const ctx = new Proxy({
+      fillRect: (x,y,width,height) => { if (height===6) bars.push({ x,y,width }); },
       createLinearGradient: () => ({ addColorStop() {} }),
       measureText: s => ({ width: Array.from(s).length * 12 }),
       fillText: (s,x,y) => {
         labels.push(s);
+        points.set(s,{x,y});
         assert.ok(x > 0 && x < w && y > 0 && y < h, s);
       }
     }, { get: (obj,key) => obj[key] ?? (() => {}) });
     const canvas = { getContext: () => ctx, toDataURL: () => "data:image/png;base64,test" };
     const paint = render({ createElement: () => canvas });
-    paint(d, functions.familyFor(family), functions.releaseVersion);
+    const data = family === "small" ? { ...d, compact: functions.smallLabels(d), session: "402 MB" } : d;
+    paint(data, functions.familyFor(family), functions.releaseVersion);
+    if (family === "small") {
+      assert.equal(points.get(data.month).x, points.get(data.session).x);
+      assert.equal(points.get("本月").x, points.get("本次").x);
+      assert.ok(points.get(data.month).y < bars[0].y && bars[0].y < points.get(data.session).y);
+      assert.ok(Math.abs(bars[0].width / (bars[0].width + bars[1].width) - data.share) < 1e-6);
+      const offline = functions.smallLabels({ ...d, online:false, status:"离线", period:"12 月流量 · 缓存", time:"12/29 21:00" });
+      assert.deepEqual(offline,{title:"离线",period:"12月",time:"12/29"});
+    }
     assert.deepEqual([canvas.width,canvas.height],[3*w,3*h]);
     assert.ok(labels.includes("ver: " + functions.releaseVersion));
     assert.ok(labels.includes(d.month) && labels.includes(d.latency));
@@ -128,7 +139,7 @@ test("无 WebView 时各尺寸的备用布局保留版本和关键数据", async
     {semiboldSystemFont: n => n}, class Color {});
   for (const family of ["small","medium","large"]) {
     const labels = [];
-    const w = { setPadding() {},addSpacer() {},addStack: () => w,addText(s) {labels.push(s);return {};} };
+    const w = { setPadding() {},centerAlignContent() {},addSpacer() {},addStack: () => w,addText(s) {labels.push(s);return {};} };
     fallback(w,model({},"设置"),family);
     assert.equal(labels.at(-1),"ver: "+releaseVersion);
     assert.ok(labels.includes("点按配置 Loon MCP"));

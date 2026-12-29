@@ -5,7 +5,7 @@
 // 在 Scriptable 中首次运行，输入本机 Loon MCP 端口和令牌。
 // 点击组件进入菜单，查看最新数据、重新测速或打开 Loon。
 // 仅连接 IPv4 回环地址，令牌单独存放在 Keychain。不会改写 Loon 设置。
-const releaseVersion = "20261229180435"; // 由 stamp-version.cjs 发布时更新
+const releaseVersion = "20261229180920"; // 由 stamp-version.cjs 发布时更新
 const KEY = "LoonPulse.v1.";
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.libraryDirectory(), KEY + "stats.json");
@@ -167,6 +167,15 @@ function model(record,issue) {
     hint:ok?"当前节点 · "+clock(test.at):path.node?"点按重测":"无测速节点",time:when.length>5?when:(issue?"缓存 ":"更新 ")+when};
 }
 
+function smallLabels(d) {
+  const cachedMonth=d.period.match(/^(\d+) 月流量/);
+  return {
+    title:d.online && d.mode!==d.node ? d.mode : d.status,
+    period:cachedMonth ? cachedMonth[1]+"月" : "本月",
+    time:d.time.replace(/^(更新|缓存) /,"").split(" ")[0]
+  };
+}
+
 // 每个尺寸按桌面上的逻辑点排版，再以 3 倍分辨率绘制。
 function paint(d, family, version) {
   const small = family === "small", large = family === "large";
@@ -251,19 +260,33 @@ function paint(d, family, version) {
   }
   function footer() {
     const y=large?333:143, pad=small?15:18;
-    const when=small ? d.time.replace(/^(更新|缓存) /,"").split(" ")[0] : d.time;
+    const when=small ? d.compact.time : d.time;
     text(when,pad,y,small?9.5:11.5,muted,500);
     text("ver: "+version,W-pad,y,small?8.4:10,muted,500,"right",small?86:135);
   }
   g.fillStyle=gradient(0,0,W*.68,H,["#0B2637","#08111F","#090C19","#19132B"]);
   g.fillRect(0,0,W,H);
   if(small) {
-    dot(17,18,3.4,active);
-    text(d.online?d.mode:d.status,25,18.5,12.5,d.online?gold:active,600,"left",62);
-    text(d.latency,145,18.5,13.5,ink,650,"right",57);
-    gauge(79,92,56,9,25,12);
-    node(79,106,13.5,136,"center");
-    text("本次 "+d.session,79,125,13,soft,600,"center",134);
+    function bar(x,y,w) {
+      fill(x,y,w,6,3,"#233448");
+      if(d.share==null)return;
+      const cut=w*Math.max(0,Math.min(1,d.share));
+      g.save();g.clip();
+      g.fillStyle=gradient(x,y,x+w,y,["#00A7CA","#42E9EF"]);
+      g.fillRect(x,y,cut,6);
+      g.fillStyle=pink;g.fillRect(x+cut,y,w-cut,6);
+      if(cut>3&&cut<w-3){g.fillStyle="#0A1320";g.fillRect(x+cut-1,y,2,6);}
+      g.restore();
+    }
+    dot(18,20,3.25,active);
+    text(d.compact.title,27,20,12.5,active,600,"left",59);
+    text(d.latency,143,20,13,ink,600,"right",55);
+    node(15,42,13.5,128,"left");
+    text(d.compact.period,15,77,13,soft,550,"left",31);
+    text(d.month,143,75,28,cyan,700,"right",94);
+    bar(15,94,128);
+    text("本次",15,116,13,soft,550);
+    text(d.session,143,116,16,ink,600,"right",92);
   } else if(!large) {
     gauge(85,88,64,11,29,13);
     key(38,102,"直连",d.md,cyan,13.5,115);
@@ -324,7 +347,7 @@ function familyFor(name) {
 }
 function fallback(w,d,family) {
   const small=family==="small",large=family==="large";
-  const pad=small?11:16;
+  const pad=small?13:16;
   w.setPadding(pad,pad,pad,pad);
   const add=(parent,s,n,c)=>{
     const t=parent.addText(s);
@@ -333,18 +356,37 @@ function fallback(w,d,family) {
     return t;
   };
   const white="#EDF9FF",cyan="#38E4F8",gray="#BECDDF";
-  add(w,d.mode+"  ·  "+d.status,small?12:15,d.online?"#52E7B8":"#FFC576");
+  if(small) {
+    const pair=(left,right,px,color,labelColor=gray)=>{
+      const row=w.addStack();
+      row.centerAlignContent();
+      add(row,left,12,labelColor);row.addSpacer();add(row,right,px,color);
+    };
+    const compact=smallLabels(d);
+    pair(compact.title,d.latency,13,white,d.online?"#52E7B8":"#FFC576");
+    w.addSpacer(4);
+    add(w,d.node,13,white).minimumScaleFactor=1;
+    w.addSpacer();
+    pair(compact.period,d.month,23,cyan);
+    w.addSpacer(5);
+    pair("本次",d.session,15,white);
+    w.addSpacer();
+    const footer=w.addStack();
+    add(footer,compact.time,9,gray);footer.addSpacer();add(footer,"ver: "+releaseVersion,8,gray);
+    return;
+  }
+  add(w,d.mode+"  ·  "+d.status,15,d.online?"#52E7B8":"#FFC576");
   w.addSpacer();
-  add(w,large?d.period:d.period.split(" · ")[0],small?11:13,gray);
-  add(w,d.month,small?25:large?39:25,cyan);
+  add(w,large?d.period:d.period.split(" · ")[0],13,gray);
+  add(w,d.month,large?39:25,cyan);
   if(large)add(w,"直连 "+d.md+"    代理 "+d.mp,16,white);
   w.addSpacer();
-  add(w,d.node,small?13:large?18:14,white).minimumScaleFactor=1;
-  add(w,(small?"":"延迟 ")+d.latency+"  ·  本次 "+d.session,small?11:large?17:14,cyan);
+  add(w,d.node,large?18:14,white).minimumScaleFactor=1;
+  add(w,"延迟 "+d.latency+"  ·  本次 "+d.session,large?17:14,cyan);
   w.addSpacer();
   const foot=w.addStack();
-  if(!small)add(foot,d.time,10,gray);
-  foot.addSpacer(); add(foot,"ver: "+releaseVersion,small?8:10,gray);
+  add(foot,d.time,10,gray);
+  foot.addSpacer(); add(foot,"ver: "+releaseVersion,10,gray);
 }
 async function widget(d,family) {
   const w=new ListWidget();
@@ -354,7 +396,8 @@ async function widget(d,family) {
   try {
     const web=new WebView();
     await web.loadHTML('<!doctype html><meta charset="utf-8">');
-    const params=JSON.stringify([d,family,releaseVersion]).replace(/\u2028|\u2029/g," ");
+    const data=family==="small" ? {...d,compact:smallLabels(d)} : d;
+    const params=JSON.stringify([data,family,releaseVersion]).replace(/\u2028|\u2029/g," ");
     const png=await web.evaluateJavaScript("("+paint.toString()+")(..."+params+")",false);
     const img=Image.fromData(Data.fromBase64String(png));
     if(!img)throw Error("PNG");
