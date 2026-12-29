@@ -136,6 +136,8 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
       const nodes = flatten(tree);
       const text = nodes.filter(n=>n.font);
       const labels = text.map(n=>n.value);
+      assert.equal(labels.filter(s=>s==="Loon").length,1);
+      assert.ok(labels.includes(d.mode));
       assert.ok(labels.includes("ver: "+releaseVersion));
       assert.ok(labels.includes("22.2 GB") && labels.includes(d.latency));
       assert.equal(labels.filter(s=>s==="直连").length,1);
@@ -173,6 +175,7 @@ test("首次配置、零流量、全代理和全直连均保留文字", async ()
   for(const family of ["small","medium","large"]) {
     for(const share of [null,0,1]){
       const tree=widget({...model({},"设置"),share},family);
+      assert.ok(flatten(tree).some(n=>n.value==="Loon"));
       assert.ok(flatten(tree).some(n=>n.value==="点按配置 Loon MCP"));
     }
   }

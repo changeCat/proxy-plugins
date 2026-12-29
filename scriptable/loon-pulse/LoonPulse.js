@@ -5,7 +5,7 @@
 // 在 Scriptable 中首次运行，输入本机 Loon MCP 端口和令牌。
 // 点击组件进入菜单，查看最新数据、重新测速或打开 Loon。
 // 仅连接 IPv4 回环地址，令牌单独存放在 Keychain。不会改写 Loon 设置。
-const releaseVersion = "20261229184014"; // 由 stamp-version.cjs 发布时更新
+const releaseVersion = "20261229184220"; // 由 stamp-version.cjs 发布时更新
 const KEY = "LoonPulse.v1.";
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.libraryDirectory(), KEY + "stats.json");
@@ -289,18 +289,21 @@ function widget(d,family) {
   }
   function header(parent) {
     const line=row(parent);
+    text(line,"Loon",large?19:narrow?12.5:14,white,true);
+    line.addSpacer(large?12:narrow?4:6);
     if(small){
-      text(line,"●",9,state);line.addSpacer(4);
-      text(line,d.online && d.node!==d.mode ? d.mode : d.status,13,state);
-      line.addSpacer();text(line,d.latency,13,white,true,.85);
+      text(line,d.online && d.node!==d.mode ? d.mode : d.status,narrow?11:12,state);
+      line.addSpacer(3);line.addSpacer();text(line,d.latency,narrow?11.5:12.5,white,true,.8);
     } else {
       const pill=row(line);
       pill.backgroundColor=new Color("#322A1D");pill.cornerRadius=14;
-      pill.setPadding(3,large?10:6,3,large?10:6);
-      text(pill,d.mode,large?15:12.5,"#FFD276");
+      const inset=large?10:narrow?4:6;
+      pill.setPadding(3,inset,3,inset);
+      text(pill,d.mode,large?15:narrow?11.5:12,"#FFD276");
+      line.addSpacer(3);
       line.addSpacer();
-      text(line,"●",large?11:9,state);line.addSpacer(4);
-      text(line,d.status,large?16:13,state);
+      text(line,"●",large?11:8,state);line.addSpacer(large?4:3);
+      text(line,d.status,large?16:narrow?12:13,state);
     }
   }
   function bar(parent,height) {
