@@ -5,7 +5,7 @@
 // 在 Scriptable 中首次运行，输入本机 Loon MCP 端口和令牌。
 // 点击组件进入菜单，查看最新数据、重新测速或打开 Loon。
 // 仅连接 IPv4 回环地址，令牌单独存放在 Keychain。不会改写 Loon 设置。
-const releaseVersion = "20261229184220"; // 由 stamp-version.cjs 发布时更新
+const releaseVersion = "20261229184827"; // 由 stamp-version.cjs 发布时更新
 const KEY = "LoonPulse.v1.";
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.libraryDirectory(), KEY + "stats.json");
@@ -241,7 +241,7 @@ function widget(d,family) {
   const white="#F6FCFF",label="#DFEAF5",muted="#BACBDF";
   const cyan="#46EAFC",pink="#F39AFF",state=d.online?"#62F2C4":"#FFCC7C";
   const pad=small?(narrow?10:12):large?15:12;
-  w.setPadding(large?14:small?10:narrow?6:9,pad,large?11:narrow?6:8,pad);
+  w.setPadding(large?14:small?12:narrow?6:9,pad,large?11:narrow?6:8,pad);
   w.spacing=0;
   w.url=URLScheme.forRunningScript();
   w.refreshAfterDate=new Date(Date.now()+(d.online?15:5)*60000);
@@ -289,12 +289,15 @@ function widget(d,family) {
   }
   function header(parent) {
     const line=row(parent);
-    text(line,"Loon",large?19:narrow?12.5:14,white,true);
-    line.addSpacer(large?12:narrow?4:6);
     if(small){
-      text(line,d.online && d.node!==d.mode ? d.mode : d.status,narrow?11:12,state);
-      line.addSpacer(3);line.addSpacer();text(line,d.latency,narrow?11.5:12.5,white,true,.8);
+      text(line,"Loon",narrow?10.5:11.5,white,true);
+      line.addSpacer(narrow?4:6);
+      text(line,d.online && d.node!==d.mode ? d.mode : d.status,narrow?10:10.5,state);
+      line.addSpacer(3);line.addSpacer();
+      text(line,d.latency,narrow?10:11,label,false,.9);
     } else {
+      text(line,"Loon",large?19:narrow?12.5:14,white,true);
+      line.addSpacer(large?12:narrow?4:6);
       const pill=row(line);
       pill.backgroundColor=new Color("#322A1D");pill.cornerRadius=14;
       const inset=large?10:narrow?4:6;
@@ -361,8 +364,8 @@ function widget(d,family) {
   }
   if(small) {
     header(w);
-    w.addSpacer(4);
-    node(w,narrow?8.5:9.4,13.5);
+    w.addSpacer(6);
+    node(w,narrow?10:11,narrow?11:11.5);
     w.addSpacer();
     const usage=row(w);
     text(usage,d.usage,narrow?12:12.5,label,false,.83);
