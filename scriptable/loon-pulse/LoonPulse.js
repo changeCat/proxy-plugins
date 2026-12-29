@@ -5,7 +5,7 @@
 // 在 Scriptable 中首次运行，输入本机 Loon MCP 端口和令牌。
 // 点击组件进入菜单，查看最新数据、重新测速或打开 Loon。
 // 仅连接 IPv4 回环地址，令牌单独存放在 Keychain。不会改写 Loon 设置。
-const releaseVersion = "20261229180920"; // 由 stamp-version.cjs 发布时更新
+const releaseVersion = "20261229182744"; // 由 stamp-version.cjs 发布时更新
 const KEY = "LoonPulse.v1.";
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.libraryDirectory(), KEY + "stats.json");
@@ -144,180 +144,32 @@ async function collect(force) {
   if(!newer||newer.at<=at)fm.writeString(cachePath,JSON.stringify(record));
   return record;
 }
+
 function model(record,issue) {
   const {stats:t,path,test,mode}=record;
-  if(!t)return {node:issue==="设置"?"点按配置 Loon MCP":"点按检查 MCP 连接",mode:"等待连接",
-    online:false,status:issue||"离线",month:"—",period:"本月流量",share:null,md:"—",mp:"—",
-    sd:"—",sp:"—",session:"—",latency:"—",hint:"暂无数据",time:"未更新"};
+  if(!t)return {
+    node:issue==="设置"?"点按配置 Loon MCP":"点按检查 MCP 连接",mode:"等待连接",
+    online:false,status:issue||"离线",month:"—",usage:"本月已用",since:"暂无记录",period:"本月已用",
+    share:null,md:"—",mp:"—",sd:"—",sp:"—",session:"—",latency:"—",hint:"暂无数据",
+    time:"未更新",shortTime:"未更新"
+  };
   const total=t.md+t.mp;
-  const date=new Date(t.from),day=date.getDate();
-  let period="本月流量"+(day!==1?" · "+day+" 日起":"");
-  const old=new Date(t.at),today=new Date();
-  let when=clock(t.at);
-  if(issue){
-    period=(old.getMonth()+1)+" 月流量 · 缓存";
-    if(old.toDateString()!==today.toDateString())when=(old.getMonth()+1)+"/"+old.getDate()+" "+when;
-  }
+  const start=new Date(t.from), old=new Date(t.at), today=new Date();
+  const sameMonth=old.getFullYear()===today.getFullYear() && old.getMonth()===today.getMonth();
+  const usage=sameMonth?"本月已用":(old.getMonth()+1)+"月已用";
+  const since=(start.getMonth()+1)+"/"+start.getDate()+" 起";
+  const date=(old.getMonth()+1)+"/"+old.getDate();
+  const shortTime=old.toDateString()===today.toDateString()?clock(t.at):date;
+  const time=issue?"缓存 "+(shortTime===date?date+" ":"")+clock(t.at):"更新 "+clock(t.at);
   const valid=path.node&&test&&path.node===test.node;
   const ok=valid&&test.ms!=null;
   return {node:path.label,mode:({rule:"自动分流",direct:"全局直连",proxy:"全局代理"})[mode]||"未知模式",
-    online:!issue,status:issue||"正常",month:size(total),period,share:total?t.md/total:null,
-    md:size(t.md,true),mp:size(t.mp,true),sd:size(t.a,true),sp:size(t.b,true),session:size(t.a+t.b),
+    online:!issue,status:issue||"正常",month:size(total),usage,since,period:usage+" · "+since,
+    share:total?t.md/total:null,md:size(t.md,true),mp:size(t.mp,true),
+    sd:size(t.a,true),sp:size(t.b,true),session:size(t.a+t.b),
     latency:ok?test.ms+" ms":path.node?"未测得":"—",
-    hint:ok?"当前节点 · "+clock(test.at):path.node?"点按重测":"无测速节点",time:when.length>5?when:(issue?"缓存 ":"更新 ")+when};
+    hint:ok?"测速于 "+clock(test.at):path.node?"点按重测":"无测速节点",time,shortTime};
 }
-
-function smallLabels(d) {
-  const cachedMonth=d.period.match(/^(\d+) 月流量/);
-  return {
-    title:d.online && d.mode!==d.node ? d.mode : d.status,
-    period:cachedMonth ? cachedMonth[1]+"月" : "本月",
-    time:d.time.replace(/^(更新|缓存) /,"").split(" ")[0]
-  };
-}
-
-// 每个尺寸按桌面上的逻辑点排版，再以 3 倍分辨率绘制。
-function paint(d, family, version) {
-  const small = family === "small", large = family === "large";
-  const W = small ? 158 : 338, H = large ? 354 : 158;
-  const c = document.createElement("canvas");
-  c.width = W * 3; c.height = H * 3;
-  const g = c.getContext("2d"), pi = Math.PI;
-  g.scale(3, 3);
-  const cyan = "#38E4F8", pink = "#F197FF", ink = "#F1FBFF";
-  const soft = "#BECDDF", muted = "#9FACBF", gold = "#FFCF65";
-  const active = d.online ? "#52E7B8" : "#FFB970";
-  const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
-  function fill(x,y,w,h,r,color,edge) {
-    g.beginPath(); g.moveTo(x+r,y);
-    g.arcTo(x+w,y,x+w,y+h,r); g.arcTo(x+w,y+h,x,y+h,r);
-    g.arcTo(x,y+h,x,y,r); g.arcTo(x,y,x+w,y,r);
-    g.closePath(); g.fillStyle=color; g.fill();
-    if(edge){ g.lineWidth=0.85; g.strokeStyle=edge; g.stroke(); }
-  }
-  function gradient(x,y,x2,y2,colors) {
-    const v = g.createLinearGradient(x,y,x2,y2);
-    colors.forEach((col,i)=>v.addColorStop(i/(colors.length-1),col));
-    return v;
-  }
-  function type(size,weight) {g.font=weight+" "+size+"px "+font;}
-  function text(s,x,y,px,color=ink,weight=600,align="left",limit=W) {
-    type(px,weight);
-    const width=g.measureText(s).width;
-    if(width>limit)type(Math.max(px*0.8,px*limit/width),weight);
-    g.fillStyle=color; g.textBaseline="middle"; g.textAlign=align;
-    g.fillText(s,x,y,limit);
-  }
-  // 保留线路末尾的编号。省略过长名称时不缩小字号。
-  function node(x,y,px,limit,align) {
-    let s=d.node.trim().replace(/\s+/g," ");
-    type(px,600);
-    if(g.measureText(s).width>limit){
-      const parts=Array.from(s);
-      const end=parts.slice(-2).join("");
-      const tail=/\d/.test(end) ? end : "";
-      if(tail)parts.splice(-2);
-      while(parts.length && g.measureText(parts.join("")+"…"+tail).width>limit)parts.pop();
-      s=parts.join("").trimEnd()+"…"+tail;
-    }
-    text(s,x,y,px,ink,600,align,limit);
-  }
-  function dot(x,y,r,color) {
-    g.save(); g.shadowColor=color; g.shadowBlur=9;
-    g.fillStyle=color; g.beginPath(); g.arc(x,y,r,0,pi*2); g.fill(); g.restore();
-  }
-  function status(x,y,px) {
-    type(px,600);
-    dot(x-g.measureText(d.status).width-9,y,3.7,active);
-    text(d.status,x,y,px,active,600,"right");
-  }
-  function pill(x,y,px) {
-    const w=px*4+19;
-    fill(x,y-px*.82,w,px*1.64,px*.82,"#25232A","#AD8840");
-    text(d.mode,x+w/2,y+0.3,px,gold,600,"center",w-12);
-  }
-  function gauge(x,y,r,stroke,numberSize,captionSize) {
-    const start=pi, stop=2*pi;
-    function arc(a,b,color) {
-      if(b<=a)return;
-      g.beginPath(); g.arc(x,y,r,a,b);
-      g.strokeStyle=color; g.lineWidth=stroke; g.stroke();
-    }
-    arc(start,stop,"#233448");
-    if(d.share!=null) {
-      const mid=pi*(1+Math.min(1,Math.max(0,d.share)));
-      arc(start,mid,gradient(x-r,y,x+r,y,["#009DBE","#18CFE6","#47E8F5"]));
-      arc(mid,stop,gradient(x,y-r,x+r,y,["#AC72F9","#F08DF9"]));
-    }
-    const caption=large ? d.period : d.period.includes("缓存") ? d.period.split(" · ")[0] : "本月流量";
-    text(caption,x,y-r*(large ? .54 : .57),captionSize,soft,500,"center",r*1.34);
-    text(d.month,x,y-r*.19,numberSize,cyan,720,"center",r*1.50);
-  }
-  function key(x,y,label,value,color,px,limit) {
-    dot(x,y,px*.24,color);
-    text(label,x+px*.68,y,px,color,600);
-    text(value,x+px*3.1,y,px,ink,650,"left",limit-px*3.1);
-  }
-  function footer() {
-    const y=large?333:143, pad=small?15:18;
-    const when=small ? d.compact.time : d.time;
-    text(when,pad,y,small?9.5:11.5,muted,500);
-    text("ver: "+version,W-pad,y,small?8.4:10,muted,500,"right",small?86:135);
-  }
-  g.fillStyle=gradient(0,0,W*.68,H,["#0B2637","#08111F","#090C19","#19132B"]);
-  g.fillRect(0,0,W,H);
-  if(small) {
-    function bar(x,y,w) {
-      fill(x,y,w,6,3,"#233448");
-      if(d.share==null)return;
-      const cut=w*Math.max(0,Math.min(1,d.share));
-      g.save();g.clip();
-      g.fillStyle=gradient(x,y,x+w,y,["#00A7CA","#42E9EF"]);
-      g.fillRect(x,y,cut,6);
-      g.fillStyle=pink;g.fillRect(x+cut,y,w-cut,6);
-      if(cut>3&&cut<w-3){g.fillStyle="#0A1320";g.fillRect(x+cut-1,y,2,6);}
-      g.restore();
-    }
-    dot(18,20,3.25,active);
-    text(d.compact.title,27,20,12.5,active,600,"left",59);
-    text(d.latency,143,20,13,ink,600,"right",55);
-    node(15,42,13.5,128,"left");
-    text(d.compact.period,15,77,13,soft,550,"left",31);
-    text(d.month,143,75,28,cyan,700,"right",94);
-    bar(15,94,128);
-    text("本次",15,116,13,soft,550);
-    text(d.session,143,116,16,ink,600,"right",92);
-  } else if(!large) {
-    gauge(85,88,64,11,29,13);
-    key(38,102,"直连",d.md,cyan,13.5,115);
-    key(38,123,"代理",d.mp,pink,13.5,115);
-    fill(168,16,1,111,0,"#263648");
-    pill(183,23,12.5); status(321,23,13);
-    node(183,54,14.5,140,"left");
-    text("延迟",183,86,14,soft,500);
-    text(d.latency,321,86,19,cyan,700,"right",98);
-    text("本次",183,115,14,soft,500);
-    text(d.session,321,115,19,ink,700,"right",98);
-  } else {
-    pill(18,27,14.5); status(319,27,15.5);
-    gauge(169,171,106,17,42,15);
-    node(169,192,18,302,"center");
-    key(30,223,"直连",d.md,cyan,16,132);
-    key(199,223,"代理",d.mp,pink,16,126);
-    const card=gradient(18,243,291,316,["#11293A","#131D32","#1D1933"]);
-    for(const x of [15,174])fill(x,243,149,73,16,card,"#284057");
-    text("节点延迟",27,258,13.5,soft,550);
-    text(d.latency,27,281,24,cyan,700,"left",126);
-    text(d.hint,27,303,11.5,soft,500,"left",126);
-    text("本次流量",186,258,13.5,soft,550);
-    text(d.session,186,281,24,cyan,700,"left",126);
-    text("直连 "+d.sd,186,303,11.5,cyan,550,"left",59);
-    text("代理 "+d.sp,251,303,11.5,pink,550,"left",60);
-  }
-  footer();
-  return c.toDataURL("image/png").split(",")[1];
-}
-
 
 async function notice(title,message){
   const a=new Alert();a.title=title;a.message=message;a.addAction("好");await a.presentAlert();
@@ -345,77 +197,215 @@ async function setup(){
 function familyFor(name) {
   return name==="small" || name==="medium" ? name : "large";
 }
-function fallback(w,d,family) {
-  const small=family==="small",large=family==="large";
-  const pad=small?13:16;
-  w.setPadding(pad,pad,pad,pad);
-  const add=(parent,s,n,c)=>{
-    const t=parent.addText(s);
-    t.font=Font.semiboldSystemFont(n); t.textColor=new Color(c);
-    t.lineLimit=1;t.minimumScaleFactor=.85;
-    return t;
-  };
-  const white="#EDF9FF",cyan="#38E4F8",gray="#BECDDF";
-  if(small) {
-    const pair=(left,right,px,color,labelColor=gray)=>{
-      const row=w.addStack();
-      row.centerAlignContent();
-      add(row,left,12,labelColor);row.addSpacer();add(row,right,px,color);
-    };
-    const compact=smallLabels(d);
-    pair(compact.title,d.latency,13,white,d.online?"#52E7B8":"#FFC576");
-    w.addSpacer(4);
-    add(w,d.node,13,white).minimumScaleFactor=1;
-    w.addSpacer();
-    pair(compact.period,d.month,23,cyan);
-    w.addSpacer(5);
-    pair("本次",d.session,15,white);
-    w.addSpacer();
-    const footer=w.addStack();
-    add(footer,compact.time,9,gray);footer.addSpacer();add(footer,"ver: "+releaseVersion,8,gray);
-    return;
+
+// 图形与文字分开。所有可见文字使用 WidgetText，在桌面按系统分辨率排版。
+function arcImage(width,share) {
+  const ctx=new DrawContext();
+  const r=width/2, stroke=Math.round(width*.077);
+  ctx.size=new Size(width,r);
+  ctx.opaque=false;
+  ctx.respectScreenScale=true;
+  function segment(start,end,color) {
+    if(end<=start)return;
+    const path=new Path(),points=[];
+    const count=Math.ceil(120*(end-start));
+    for(let i=0;i<=count;i++){
+      const angle=Math.PI*(start+(end-start)*i/count);
+      const radius=r-stroke/2;
+      points.push(new Point(r-radius*Math.cos(angle),r-radius*Math.sin(angle)));
+    }
+    path.addLines(points);
+    ctx.setLineWidth(stroke);
+    ctx.setStrokeColor(new Color(color));
+    ctx.addPath(path);
+    ctx.strokePath();
   }
-  add(w,d.mode+"  ·  "+d.status,15,d.online?"#52E7B8":"#FFC576");
-  w.addSpacer();
-  add(w,large?d.period:d.period.split(" · ")[0],13,gray);
-  add(w,d.month,large?39:25,cyan);
-  if(large)add(w,"直连 "+d.md+"    代理 "+d.mp,16,white);
-  w.addSpacer();
-  add(w,d.node,large?18:14,white).minimumScaleFactor=1;
-  add(w,"延迟 "+d.latency+"  ·  本次 "+d.session,large?17:14,cyan);
-  w.addSpacer();
-  const foot=w.addStack();
-  add(foot,d.time,10,gray);
-  foot.addSpacer(); add(foot,"ver: "+releaseVersion,10,gray);
+  if(share==null)segment(0,1,"#32465B");
+  else {
+    const cut=Math.max(0,Math.min(share,1));
+    segment(0,cut,"#13CDE5");
+    segment(cut,1,"#EB84FA");
+  }
+  return ctx.getImage();
 }
-async function widget(d,family) {
+function widget(d,family) {
   const w=new ListWidget();
-  w.setPadding(0,0,0,0); w.backgroundColor=new Color("#08111F");
+  const small=family==="small", large=family==="large";
+  const narrow=Device.screenSize().width<=375;
+  const white="#F6FCFF",label="#DFEAF5",muted="#BACBDF";
+  const cyan="#46EAFC",pink="#F39AFF",state=d.online?"#62F2C4":"#FFCC7C";
+  const pad=small?(narrow?10:12):large?15:12;
+  w.setPadding(large?14:small?10:narrow?6:9,pad,large?11:narrow?6:8,pad);
+  w.spacing=0;
   w.url=URLScheme.forRunningScript();
   w.refreshAfterDate=new Date(Date.now()+(d.online?15:5)*60000);
-  try {
-    const web=new WebView();
-    await web.loadHTML('<!doctype html><meta charset="utf-8">');
-    const data=family==="small" ? {...d,compact:smallLabels(d)} : d;
-    const params=JSON.stringify([data,family,releaseVersion]).replace(/\u2028|\u2029/g," ");
-    const png=await web.evaluateJavaScript("("+paint.toString()+")(..."+params+")",false);
-    const img=Image.fromData(Data.fromBase64String(png));
-    if(!img)throw Error("PNG");
-    w.backgroundImage=img;
-  } catch (_) {
-    fallback(w,d,family);
-    return w;
+  function gradient(colors,locations) {
+    const g=new LinearGradient();
+    g.colors=colors.map(c=>new Color(c));g.locations=locations;
+    return g;
+  }
+  w.backgroundGradient=gradient(["#0C2131","#080F1C","#141226"],[0,.48,1]);
+  function text(parent,value,size,color=white,strong=false,min=.9) {
+    const t=parent.addText(value);
+    t.font=strong?Font.boldSystemFont(size):Font.semiboldSystemFont(size);
+    t.textColor=new Color(color); t.lineLimit=1;t.minimumScaleFactor=min;
+    return t;
+  }
+  function row(parent) {
+    const s=parent.addStack();s.layoutHorizontally();s.centerAlignContent();s.spacing=0;
+    return s;
+  }
+  function column(parent) {
+    const s=parent.addStack();s.layoutVertically();s.spacing=0;return s;
+  }
+  function center(parent,value,size,color,strong,min) {
+    const line=row(parent);line.addSpacer();
+    text(line,value,size,color,strong,min);
+    line.addSpacer();
+  }
+  function pair(parent,title,value,px,numberSize,color=white) {
+    const line=row(parent);text(line,title,px,label);
+    line.addSpacer();text(line,value,numberSize,color,true,.81);
+  }
+  function node(parent,limit,px,centered=false) {
+    // 长节点名优先保留末尾的线路编号，避免把整排文字压小。
+    const chars=Array.from(d.node.trim().replace(/\s+/g," "));
+    const units=s=>s.reduce((n,c)=>n+(/[^\x00-\xff]/.test(c) ? 1 : /[il .]/.test(c) ? .32 : .63),0);
+    let name=chars.join("");
+    if(units(chars)>limit){
+      const suffix=(name.match(/\d{1,5}$/)||[""])[0];
+      if(suffix)chars.splice(-suffix.length);
+      while(chars.length && units(chars)+1+suffix.length*.63>limit)chars.pop();
+      name=chars.join("").trimEnd()+"…"+suffix;
+    }
+    if(centered)center(parent,name,px,white,false,.94);
+    else text(parent,name,px,white,false,.94);
+  }
+  function header(parent) {
+    const line=row(parent);
+    if(small){
+      text(line,"●",9,state);line.addSpacer(4);
+      text(line,d.online && d.node!==d.mode ? d.mode : d.status,13,state);
+      line.addSpacer();text(line,d.latency,13,white,true,.85);
+    } else {
+      const pill=row(line);
+      pill.backgroundColor=new Color("#322A1D");pill.cornerRadius=14;
+      pill.setPadding(3,large?10:6,3,large?10:6);
+      text(pill,d.mode,large?15:12.5,"#FFD276");
+      line.addSpacer();
+      text(line,"●",large?11:9,state);line.addSpacer(4);
+      text(line,d.status,large?16:13,state);
+    }
+  }
+  function bar(parent,height) {
+    const line=row(parent);line.size=new Size(0,height);line.cornerRadius=height/2;
+    line.addSpacer();
+    const f=d.share;
+    if(f==null || f<=0 || f>=1){
+      line.backgroundColor=new Color(f==null?"#32465B":f<=0?pink:cyan);
+    }else{
+      const gap=Math.min(.006,f/2,(1-f)/2);
+      const bg=gradient(["#08BEDB",cyan,pink,"#D97CFA"],[0,f-gap,f+gap,1]);
+      bg.startPoint=new Point(0,.5);bg.endPoint=new Point(1,.5);
+      line.backgroundGradient=bg;
+    }
+  }
+  function gauge(parent,width) {
+    const outer=row(parent); outer.addSpacer();
+    const chart=column(outer);chart.size=new Size(width,width/2);
+    outer.addSpacer();
+    try {chart.backgroundImage=arcImage(width,d.share);}
+    catch(_) {bar(chart,5);}
+    // 弧顶内侧更窄，日期和读数分别留出安全边距。
+    chart.addSpacer();
+    if(large){
+      center(chart,d.period,narrow?12:13.5,label,false,.88);
+      chart.addSpacer(2);
+    }
+    const number=row(chart);
+    const inset=Math.ceil(width*.145);
+    number.setPadding(0,inset,0,inset);
+    number.addSpacer();
+    text(number,d.month,large?(narrow?30:34):(narrow?20:23),cyan,true,.74);
+    number.addSpacer();
+    chart.addSpacer(large?3:2);
+  }
+  function key(parent,title,amount,color,px) {
+    const line=row(parent);
+    text(line,"●",px*.65,color);line.addSpacer(5);
+    text(line,title,px,color);line.addSpacer(5);
+    text(line,amount,px,white,true,.84);
+  }
+  if(small) {
+    header(w);
+    w.addSpacer(4);
+    node(w,narrow?8.5:9.4,13.5);
+    w.addSpacer();
+    const usage=row(w),caption=column(usage);
+    text(caption,d.usage,12.5,label);
+    caption.addSpacer(1);text(caption,d.since,10.5,muted);
+    usage.addSpacer(4);usage.addSpacer();
+    text(usage,d.month,narrow?19:21,cyan,true,.73);
+    w.addSpacer(5);bar(w,5);w.addSpacer(6);
+    pair(w,"本次连接",d.session,12.5,15);
+  }else if(!large){
+    const body=row(w);
+    const left=column(body);
+    const width=narrow?114:130;
+    left.size=new Size(width,0);
+    center(left,d.period,12,label,false,.87);
+    left.addSpacer(narrow?1:3);
+    gauge(left,width-4);
+    left.addSpacer(narrow?1:3);
+    const legend=column(left);
+    legend.setPadding(0,10,0,0);
+    key(legend,"直连",d.md,cyan,13);
+    legend.addSpacer(2);key(legend,"代理",d.mp,pink,13);
+    body.addSpacer();
+    const rule=body.addStack();rule.size=new Size(1,99);rule.backgroundColor=new Color("#304457");
+    body.addSpacer();
+    const right=column(body);
+    right.size=new Size(narrow?132:151,0);
+    header(right);right.addSpacer(8);
+    node(right,narrow?9:10,14);
+    right.addSpacer(11);
+    pair(right,"延迟",d.latency,13,18,cyan);
+    right.addSpacer(6);
+    pair(right,"本次连接",d.session,13,narrow?15:16);
+  }else{
+    header(w);w.addSpacer();
+    gauge(w,narrow?194:218);
+    w.addSpacer(7);node(w,narrow?14:16,18,true);
+    w.addSpacer();
+    const keys=row(w);
+    keys.addSpacer();key(keys,"直连",d.md,cyan,16);
+    keys.addSpacer();key(keys,"代理",d.mp,pink,16);keys.addSpacer();
+    w.addSpacer();
+    const cards=row(w);
+    function card(title,value) {
+      const s=column(cards);
+      s.setPadding(8,10,8,10);s.cornerRadius=15;
+      s.backgroundColor=new Color("#152137");
+      s.borderColor=new Color("#293F55");s.borderWidth=.7;
+      const head=row(s);text(head,title,13,label);head.addSpacer();
+      s.addSpacer(2);text(s,value,narrow?21:23,cyan,true,.82);
+      s.addSpacer(2);return s;
+    }
+    const latency=card("节点延迟",d.latency);
+    text(latency,d.hint,11.5,muted);
+    cards.addSpacer(9);
+    const session=card("本次连接用量",d.session);
+    const detail=row(session);
+    text(detail,"直连 "+d.sd,narrow?10.5:11.5,cyan,false,.8);
+    detail.addSpacer(4);detail.addSpacer();text(detail,"代理 "+d.sp,narrow?10.5:11.5,pink,false,.8);
   }
   w.addSpacer();
-  if(family!=="small" && d.status!=="设置"){
-    const row=w.addStack();
-    row.size=new Size(0,family==="large"?32:25); row.url="loon://";
-    row.addSpacer(); const t=row.addText("ver: "+releaseVersion);
-    t.textOpacity=0; t.font=Font.systemFont(9); row.addSpacer();
-  }
+  const footer=row(w);
+  if(!small && d.status!=="设置")footer.url="loon://";
+  text(footer,small?d.shortTime:d.time,small?9.5:11.5,muted);
+  footer.addSpacer();text(footer,"ver: "+releaseVersion,small?8.5:10,muted);
   return w;
 }
-
 
 async function main(){
   let force=false, family=familyFor(config.widgetFamily);
@@ -424,7 +414,7 @@ async function main(){
       if(!await setup())return;
     }else{
       const a=new Alert();a.title="Loon Pulse";
-      a.message="本月流量按本机采样累计，可能漏计两次刷新间已结束的会话。节点来自全局策略或分流匹配结果。";
+      a.message="本月已用为起算日以来 Loon 记录的直连和代理流量，包含上传和下载。每月重计，可能漏计两次刷新间结束的连接。\n\n本次连接为当前隧道启动以来的用量。套餐余额请以服务商为准。";
       for(const item of ["刷新并预览","重新测速并预览","连接与策略组","打开 Loon","预览小号","预览中号","预览大号"])a.addAction(item);
       a.addCancelAction("取消");
       const choice=await a.presentSheet();
@@ -447,7 +437,7 @@ async function main(){
         (/^(HTTP \d+|RPC|DATA|PORT)$/.test(e.message)?"\n"+e.message:""));
     }
   }
-  const w=await widget(model(record,issue),family);
+  const w=widget(model(record,issue),family);
   Script.setWidget(w);
   if(inApp){
     if(family==="small")await w.presentSmall();
