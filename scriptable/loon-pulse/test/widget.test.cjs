@@ -65,10 +65,73 @@ test("零流量和离线缓存有明确标识", async () => {
   const { model, accumulate, size } = await api;
   const now = Date.now();
   const stats = accumulate(null, { startedAt: now, traffic: { directBytes: 0, proxyBytes: 0 } }, now);
-  const record = { stats, path: { label: "全局直连" }, mode: "direct", flags: [true, false, null] };
+  const record = { stats, path: { label: "全局直连" }, mode: "direct" };
   assert.equal(model(record, "").share, null);
   assert.equal(model(record, "").month, "0 B");
   assert.equal(size(1024 ** 2), "1 MB");
   assert.match(model(record, "离线").period, /缓存/);
   assert.equal(model({}, "设置").online, false);
+});
+
+test("三个尺寸独立绘制，显示发布版本，不请求旧开关", async () => {
+  const calls = [];
+  const main = source.slice(0, source.lastIndexOf("await main();"));
+  const build = new AsyncFunction("FileManager", "config", "Keychain", "mock",
+    main + "\nconnection = () => mock; return { collect, paint, model, familyFor, releaseVersion };");
+  const mock = {
+    init: async () => {},
+    async call(name) {
+      calls.push(name);
+      if (name === "status") return {
+        flowMode: "rule", startedAt: Date.now(),
+        traffic: { directBytes: 2000, proxyBytes: 1000 }
+      };
+      if (name === "rule_match") return { policy: "A" };
+      if (name === "policy_list") return { items: [{ name: "A", selected: "超长节点名称测试".repeat(4) + "39" }] };
+      if (name === "benchmark_node") return { result: "87 ms" };
+      throw Error(name);
+    }
+  };
+  const fm = { local: () => ({ libraryDirectory: () => "", joinPath: () => "cache", writeString() {} }) };
+  const functions = await build(fm, {}, {contains: () => false}, mock);
+  const d = functions.model(await functions.collect(false), "");
+  assert.deepEqual(calls, ["status", "rule_match", "policy_list", "benchmark_node"]);
+  assert.equal(d.latency, "87 ms");
+  assert.match(functions.releaseVersion, /^\d{14}$/);
+  const render = new Function("document", "return (" + functions.paint.toString() + ")");
+  for (const [family,w,h] of [["small",158,158],["medium",338,158],["large",338,354]]) {
+    const labels = [];
+    const ctx = new Proxy({
+      createLinearGradient: () => ({ addColorStop() {} }),
+      measureText: s => ({ width: Array.from(s).length * 12 }),
+      fillText: (s,x,y) => {
+        labels.push(s);
+        assert.ok(x > 0 && x < w && y > 0 && y < h, s);
+      }
+    }, { get: (obj,key) => obj[key] ?? (() => {}) });
+    const canvas = { getContext: () => ctx, toDataURL: () => "data:image/png;base64,test" };
+    const paint = render({ createElement: () => canvas });
+    paint(d, functions.familyFor(family), functions.releaseVersion);
+    assert.deepEqual([canvas.width,canvas.height],[3*w,3*h]);
+    assert.ok(labels.includes("ver: " + functions.releaseVersion));
+    assert.ok(labels.includes(d.month) && labels.includes(d.latency));
+    assert.ok(labels.some(s => s.endsWith("…39")));
+    assert.doesNotMatch(labels.join(" "), /LOON_|脚本|复写|MITM/);
+  }
+});
+
+test("无 WebView 时各尺寸的备用布局保留版本和关键数据", async () => {
+  const api = new AsyncFunction("FileManager","config","Font","Color",
+    source.slice(0,source.lastIndexOf("await main();")) + "\nreturn {fallback,model,releaseVersion};");
+  const { fallback,model,releaseVersion } = await api(
+    {local: () => ({ libraryDirectory: () => "",joinPath: () => "" })}, {},
+    {semiboldSystemFont: n => n}, class Color {});
+  for (const family of ["small","medium","large"]) {
+    const labels = [];
+    const w = { setPadding() {},addSpacer() {},addStack: () => w,addText(s) {labels.push(s);return {};} };
+    fallback(w,model({},"设置"),family);
+    assert.equal(labels.at(-1),"ver: "+releaseVersion);
+    assert.ok(labels.includes("点按配置 Loon MCP"));
+    assert.doesNotMatch(labels.join(" "),/LOON_|脚本|复写|MITM/);
+  }
 });

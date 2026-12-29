@@ -1,10 +1,11 @@
 // Variables used by Scriptable.
 // These must be at the very top of the file. Do not edit.
 // icon-color: teal; icon-glyph: tachometer-alt;
-// Loon Pulse · iOS 大号组件
+// Loon Pulse · iOS 小号、中号和大号组件
 // 在 Scriptable 中首次运行，输入本机 Loon MCP 端口和令牌。
 // 点击组件进入菜单，查看最新数据、重新测速或打开 Loon。
 // 仅连接 IPv4 回环地址，令牌单独存放在 Keychain。不会改写 Loon 设置。
+const releaseVersion = "20261229180435"; // 由 stamp-version.cjs 发布时更新
 const KEY = "LoonPulse.v1.";
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.libraryDirectory(), KEY + "stats.json");
@@ -131,25 +132,23 @@ async function collect(force) {
   const s=await call("status");
   const at=Date.now(),last=cached();
   const stats=accumulate(last.stats,s,at);
-  const [path,...switches]=await Promise.all([route(s,call,read("group")),
-    ...["script","rewrite","mitm"].map(k=>optional(call(k+"_status")))]);
-  const flags=switches.map(r=>r&&typeof r.enabled==="boolean"?r.enabled:null);
+  const path=await route(s,call,read("group"));
   let test=last.test;
   if(!test||test.node!==path.node||at-test.at>3600000)test=null;
   if(path.node && (force||!test||at-test.at>=900000)) {
     const result=await optional(call("benchmark_node",{node:path.node},force?35:4));
     test={node:path.node,at,ms:latency(result,path.node)};
   }
-  const record={stats,test,flags,path,mode:s.flowMode};
+  const record={stats,test,path,mode:s.flowMode};
   const newer=cached().stats;
   if(!newer||newer.at<=at)fm.writeString(cachePath,JSON.stringify(record));
   return record;
 }
 function model(record,issue) {
-  const {stats:t,flags,path,test,mode}=record;
+  const {stats:t,path,test,mode}=record;
   if(!t)return {node:issue==="设置"?"点按配置 Loon MCP":"点按检查 MCP 连接",mode:"等待连接",
     online:false,status:issue||"离线",month:"—",period:"本月流量",share:null,md:"—",mp:"—",
-    sd:"—",sp:"—",session:"—",latency:"—",hint:"暂无数据",flags:[null,null,null],time:"未更新"};
+    sd:"—",sp:"—",session:"—",latency:"—",hint:"暂无数据",time:"未更新"};
   const total=t.md+t.mp;
   const date=new Date(t.from),day=date.getDate();
   let period="本月流量"+(day!==1?" · "+day+" 日起":"");
@@ -165,129 +164,137 @@ function model(record,issue) {
     online:!issue,status:issue||"正常",month:size(total),period,share:total?t.md/total:null,
     md:size(t.md,true),mp:size(t.mp,true),sd:size(t.a,true),sp:size(t.b,true),session:size(t.a+t.b),
     latency:ok?test.ms+" ms":path.node?"未测得":"—",
-    hint:ok?"当前节点 · "+clock(test.at):path.node?"点按重测":"无测速节点",flags,time:when.length>5?when:(issue?"缓存 ":"更新 ")+when};
+    hint:ok?"当前节点 · "+clock(test.at):path.node?"点按重测":"无测速节点",time:when.length>5?when:(issue?"缓存 ":"更新 ")+when};
 }
 
-// 绘制大号组件。传入的仅为显示数据，不包含连接设置。
-function paint(d, preview) {
+// 每个尺寸按桌面上的逻辑点排版，再以 3 倍分辨率绘制。
+function paint(d, family, version) {
+  const small = family === "small", large = family === "large";
+  const W = small ? 158 : 338, H = large ? 354 : 158;
   const c = document.createElement("canvas");
-  c.width = 1100; c.height = 1144;
+  c.width = W * 3; c.height = H * 3;
   const g = c.getContext("2d"), pi = Math.PI;
-  const cyan = "#27DFF8", pink = "#EC80F9", gray = "#ADB8CC", white = "#D6FAFF";
+  g.scale(3, 3);
+  const cyan = "#38E4F8", pink = "#F197FF", ink = "#F1FBFF";
+  const soft = "#BECDDF", muted = "#9FACBF", gold = "#FFCF65";
+  const active = d.online ? "#52E7B8" : "#FFB970";
   const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
-  function gradient(x, y, X, Y, colors) {
-    const v = g.createLinearGradient(x, y, X, Y);
-    colors.forEach(([i, col]) => v.addColorStop(i, col));
+  function fill(x,y,w,h,r,color,edge) {
+    g.beginPath(); g.moveTo(x+r,y);
+    g.arcTo(x+w,y,x+w,y+h,r); g.arcTo(x+w,y+h,x,y+h,r);
+    g.arcTo(x,y+h,x,y,r); g.arcTo(x,y,x+w,y,r);
+    g.closePath(); g.fillStyle=color; g.fill();
+    if(edge){ g.lineWidth=0.85; g.strokeStyle=edge; g.stroke(); }
+  }
+  function gradient(x,y,x2,y2,colors) {
+    const v = g.createLinearGradient(x,y,x2,y2);
+    colors.forEach((col,i)=>v.addColorStop(i/(colors.length-1),col));
     return v;
   }
-  function box(x, y, w, h, r, fill, stroke, width) {
-    g.beginPath();
-    g.moveTo(x+r,y); g.arcTo(x+w,y,x+w,y+h,r); g.arcTo(x+w,y+h,x,y+h,r);
-    g.arcTo(x,y+h,x,y,r); g.arcTo(x,y,x+w,y,r); g.closePath();
-    if (fill) {g.fillStyle = fill; g.fill();}
-    if (stroke) {g.lineWidth = width; g.strokeStyle = stroke; g.stroke();}
+  function type(size,weight) {g.font=weight+" "+size+"px "+font;}
+  function text(s,x,y,px,color=ink,weight=600,align="left",limit=W) {
+    type(px,weight);
+    const width=g.measureText(s).width;
+    if(width>limit)type(Math.max(px*0.8,px*limit/width),weight);
+    g.fillStyle=color; g.textBaseline="middle"; g.textAlign=align;
+    g.fillText(s,x,y,limit);
   }
-  function aura(x,y,r,color) {
-    const v = g.createRadialGradient(x,y,0,x,y,r);
-    v.addColorStop(0,color); v.addColorStop(1,"transparent");
-    g.fillStyle = v; g.fillRect(0,0,1100,1144);
-  }
-  function dot(x,y,color) {
-    g.save(); g.shadowColor=color; g.shadowBlur=19; g.fillStyle=color;
-    g.beginPath(); g.arc(x,y,11.7,0,2*pi); g.fill(); g.restore();
-  }
-  function type(size,weight) {g.font = weight+" "+size+"px "+font;}
-  function label(str,x,y,px,col,weight=500,align="left",max=1000,glow=0) {
-    g.save(); type(px,weight); g.fillStyle=col; g.textAlign=align; g.textBaseline="middle";
-    if (glow) {g.shadowColor=col; g.shadowBlur=glow;}
-    g.fillText(str,x,y,max); g.restore();
-  }
-  function line(pieces,x,y,size,limit,center) {
-    type(size,500);
-    const width=pieces.reduce((n,p)=>n+g.measureText(p[0]).width,0);
-    const scale=Math.min(1,limit/width);
-    g.save(); g.translate(center?x-width*scale/2:x,y); g.scale(scale,1);
-    let cursor=0;
-    for(const [s,color] of pieces) {
-      label(s,cursor,0,size,color); cursor+=g.measureText(s).width;
+  // 保留线路末尾的编号。省略过长名称时不缩小字号。
+  function node(x,y,px,limit,align) {
+    let s=d.node.trim().replace(/\s+/g," ");
+    type(px,600);
+    if(g.measureText(s).width>limit){
+      const parts=Array.from(s);
+      const end=parts.slice(-2).join("");
+      const tail=/\d/.test(end) ? end : "";
+      if(tail)parts.splice(-2);
+      while(parts.length && g.measureText(parts.join("")+"…"+tail).width>limit)parts.pop();
+      s=parts.join("").trimEnd()+"…"+tail;
     }
-    g.restore();
-    return width*scale;
+    text(s,x,y,px,ink,600,align,limit);
   }
-  if(preview) {box(0,0,1100,1144,101,"#080910"); g.clip();}
-  g.fillStyle="#070810"; g.fillRect(0,0,1100,1144);
-  aura(36,-25,810,"#0b2939"); aura(1030,1110,630,"#21152f");
-  aura(95,1160,470,"#0a1a27");
-  const rim=gradient(0,0,620,1100,[[0,"#3A788C"],[0.39,"#142333"],[0.72,"#102230"],[1,"#3B465E"]]);
-  box(1.5,1.5,1097,1141,100,null,rim,3);
-  // 顶栏
-  Array.from("LOON").forEach((s,i)=>label(s,64+i*32,84,45,"#E8FDFF",700,"center",29,2));
-  box(182,100,24,6,1,cyan);
-  const gold="#FFCD4E";
-  box(461,50,178,61,31,"rgba(255,198,42,0.045)",gold,3);
-  label(d.mode,550,83,34,gold,500,"center",152);
-  const statusColor=d.online?"#45E3B0":"#FFC85C";
-  dot(941,81,statusColor); label(d.status,1049,83,39,statusColor,600,"right",88);
-  // 环的弧长对应直连和代理的字节占比。
-  const track = gradient(241,576,854,434,[[0,"#0094B2"],[0.53,"#11B9D5"],[1,"#28E1F7"]]);
-  const violet = gradient(870,260,870,600,[[0,"#AF66EF"],[1,pink]]);
-  function arc(a,b,col) {
-    if(b<=a)return;
-    g.beginPath(); g.arc(550,596,307.5,a,b);
-    g.lineWidth=52; g.strokeStyle=col; g.stroke();
+  function dot(x,y,r,color) {
+    g.save(); g.shadowColor=color; g.shadowBlur=9;
+    g.fillStyle=color; g.beginPath(); g.arc(x,y,r,0,pi*2); g.fill(); g.restore();
   }
-  arc(pi,2*pi,"#1B2B3C");
-  if (d.share!=null) {
-    const mid=pi*(1+d.share);
-    arc(pi,mid,track); arc(mid,2*pi,violet);
+  function status(x,y,px) {
+    type(px,600);
+    dot(x-g.measureText(d.status).width-9,y,3.7,active);
+    text(d.status,x,y,px,active,600,"right");
   }
-  label(d.month,550,456,77,cyan,700,"center",390,9);
-  let node=d.node;
-  type(35,500);
-  const hasSG = preview && node.startsWith("🇸🇬");
-  if(hasSG) node=node.slice(4).trim();
-  let available=hasSG?382:434;
-  if(g.measureText(node).width>available) {
-    const chars=Array.from(node);
-    while(chars.length&&g.measureText(chars.join("")+"…").width>available) chars.pop();
-    node=chars.join("")+"…";
+  function pill(x,y,px) {
+    const w=px*4+19;
+    fill(x,y-px*.82,w,px*1.64,px*.82,"#25232A","#AD8840");
+    text(d.mode,x+w/2,y+0.3,px,gold,600,"center",w-12);
   }
-  if(hasSG) {
-    // 在不支持旗帜表情的 Windows 预览中补绘新加坡旗。
-    const x=550-(g.measureText(node).width+53)/2;
-    g.save();g.translate(x,505);box(0,0,41,28,3,"#fff");g.clip();
-    g.fillStyle="#EF3340";g.fillRect(0,0,41,14);
-    function circle(x,y,r,col) {g.beginPath();g.arc(x,y,r,0,pi*2);g.fillStyle=col;g.fill();}
-    circle(8,7,5.5,"#fff");circle(10.5,7,5.25,"#EF3340");
-    for(let i=0;i<5;i++)circle(12+3.2*Math.sin(2*pi*i/5),7-3.2*Math.cos(2*pi*i/5),.8,"white");
-    g.restore();
+  function gauge(x,y,r,stroke,numberSize,captionSize) {
+    const start=pi, stop=2*pi;
+    function arc(a,b,color) {
+      if(b<=a)return;
+      g.beginPath(); g.arc(x,y,r,a,b);
+      g.strokeStyle=color; g.lineWidth=stroke; g.stroke();
+    }
+    arc(start,stop,"#233448");
+    if(d.share!=null) {
+      const mid=pi*(1+Math.min(1,Math.max(0,d.share)));
+      arc(start,mid,gradient(x-r,y,x+r,y,["#009DBE","#18CFE6","#47E8F5"]));
+      arc(mid,stop,gradient(x,y-r,x+r,y,["#AC72F9","#F08DF9"]));
+    }
+    const caption=large ? d.period : d.period.includes("缓存") ? d.period.split(" · ")[0] : "本月流量";
+    text(caption,x,y-r*(large ? .54 : .57),captionSize,soft,500,"center",r*1.34);
+    text(d.month,x,y-r*.19,numberSize,cyan,720,"center",r*1.50);
   }
-  label(node,hasSG?576:550,521,35,white,450,"center",available,1);
-  label(d.period,550,568,31,gray,450,"center",430);
-  function key(x,title,value,color) {
-    const w=line([[title+" ",color],[value,gray]],x+16,652,34,357,true);
-    dot(x-w/2-9,649,color);
+  function key(x,y,label,value,color,px,limit) {
+    dot(x,y,px*.24,color);
+    text(label,x+px*.68,y,px,color,600);
+    text(value,x+px*3.1,y,px,ink,650,"left",limit-px*3.1);
   }
-  key(223,"直连",d.md,cyan); key(888,"代理",d.mp,pink);
-  // 信息卡
-  for(const x of [51,560]) {
-    const fill=gradient(x,806,x+90,1011,[[0,"#102638"],[.54,"#15162B"],[1,"#101121"]]);
-    box(x,806,489,207,56,fill,"#21495B",3);
+  function footer() {
+    const y=large?333:143, pad=small?15:18;
+    const when=small ? d.time.replace(/^(更新|缓存) /,"").split(" ")[0] : d.time;
+    text(when,pad,y,small?9.5:11.5,muted,500);
+    text("ver: "+version,W-pad,y,small?8.4:10,muted,500,"right",small?86:135);
   }
-  label("延迟",82,851,34,gray); label("本次流量",592,851,34,gray);
-  label(d.latency,82,918,53,cyan,680,"left",422,8);
-  label(d.session,592,918,53,cyan,680,"left",426,8);
-  label(d.hint,82,977,31,gray,450,"left",427);
-  line([["直连 ",cyan],[d.sd+"  ",gray],["代理 ",pink],[d.sp,gray]],592,977,31,429,false);
-  ["脚本","复写","MITM"].forEach((s,i)=>{
-    const x=51+280*i, enabled=d.flags[i];
-    const col=enabled===true?"#48DAEB":"#576879";
-    box(x,1045,260,61,31,enabled?"rgba(24,178,207,.055)":"rgba(98,112,134,.06)",col,3);
-    label(s+" "+(enabled==null?"—":enabled?"开":"关"),x+130,1077,31,enabled?white:gray,500,"center",215);
-  });
-  label(d.time,1049,1079,30,gray,500,"right",156);
+  g.fillStyle=gradient(0,0,W*.68,H,["#0B2637","#08111F","#090C19","#19132B"]);
+  g.fillRect(0,0,W,H);
+  if(small) {
+    dot(17,18,3.4,active);
+    text(d.online?d.mode:d.status,25,18.5,12.5,d.online?gold:active,600,"left",62);
+    text(d.latency,145,18.5,13.5,ink,650,"right",57);
+    gauge(79,92,56,9,25,12);
+    node(79,106,13.5,136,"center");
+    text("本次 "+d.session,79,125,13,soft,600,"center",134);
+  } else if(!large) {
+    gauge(85,88,64,11,29,13);
+    key(38,102,"直连",d.md,cyan,13.5,115);
+    key(38,123,"代理",d.mp,pink,13.5,115);
+    fill(168,16,1,111,0,"#263648");
+    pill(183,23,12.5); status(321,23,13);
+    node(183,54,14.5,140,"left");
+    text("延迟",183,86,14,soft,500);
+    text(d.latency,321,86,19,cyan,700,"right",98);
+    text("本次",183,115,14,soft,500);
+    text(d.session,321,115,19,ink,700,"right",98);
+  } else {
+    pill(18,27,14.5); status(319,27,15.5);
+    gauge(169,171,106,17,42,15);
+    node(169,192,18,302,"center");
+    key(30,223,"直连",d.md,cyan,16,132);
+    key(199,223,"代理",d.mp,pink,16,126);
+    const card=gradient(18,243,291,316,["#11293A","#131D32","#1D1933"]);
+    for(const x of [15,174])fill(x,243,149,73,16,card,"#284057");
+    text("节点延迟",27,258,13.5,soft,550);
+    text(d.latency,27,281,24,cyan,700,"left",126);
+    text(d.hint,27,303,11.5,soft,500,"left",126);
+    text("本次流量",186,258,13.5,soft,550);
+    text(d.session,186,281,24,cyan,700,"left",126);
+    text("直连 "+d.sd,186,303,11.5,cyan,550,"left",59);
+    text("代理 "+d.sp,251,303,11.5,pink,550,"left",60);
+  }
+  footer();
   return c.toDataURL("image/png").split(",")[1];
 }
+
 
 async function notice(title,message){
   const a=new Alert();a.title=title;a.message=message;a.addAction("好");await a.presentAlert();
@@ -312,54 +319,76 @@ async function setup(){
   else if(Keychain.contains(KEY+"group"))Keychain.remove(KEY+"group");
   return true;
 }
-async function widget(d) {
+function familyFor(name) {
+  return name==="small" || name==="medium" ? name : "large";
+}
+function fallback(w,d,family) {
+  const small=family==="small",large=family==="large";
+  const pad=small?11:16;
+  w.setPadding(pad,pad,pad,pad);
+  const add=(parent,s,n,c)=>{
+    const t=parent.addText(s);
+    t.font=Font.semiboldSystemFont(n); t.textColor=new Color(c);
+    t.lineLimit=1;t.minimumScaleFactor=.85;
+    return t;
+  };
+  const white="#EDF9FF",cyan="#38E4F8",gray="#BECDDF";
+  add(w,d.mode+"  ·  "+d.status,small?12:15,d.online?"#52E7B8":"#FFC576");
+  w.addSpacer();
+  add(w,large?d.period:d.period.split(" · ")[0],small?11:13,gray);
+  add(w,d.month,small?25:large?39:25,cyan);
+  if(large)add(w,"直连 "+d.md+"    代理 "+d.mp,16,white);
+  w.addSpacer();
+  add(w,d.node,small?13:large?18:14,white).minimumScaleFactor=1;
+  add(w,(small?"":"延迟 ")+d.latency+"  ·  本次 "+d.session,small?11:large?17:14,cyan);
+  w.addSpacer();
+  const foot=w.addStack();
+  if(!small)add(foot,d.time,10,gray);
+  foot.addSpacer(); add(foot,"ver: "+releaseVersion,small?8:10,gray);
+}
+async function widget(d,family) {
   const w=new ListWidget();
-  w.setPadding(0,0,0,0); w.backgroundColor=new Color("#070810");
-  const url=URLScheme.forRunningScript();
-  w.url=url;
+  w.setPadding(0,0,0,0); w.backgroundColor=new Color("#08111F");
+  w.url=URLScheme.forRunningScript();
   w.refreshAfterDate=new Date(Date.now()+(d.online?15:5)*60000);
   try {
     const web=new WebView();
     await web.loadHTML('<!doctype html><meta charset="utf-8">');
-    const js="("+paint.toString()+")("+JSON.stringify(d).replace(/\u2028|\u2029/g," ")+",false)";
-    const png=await web.evaluateJavaScript(js,false);
+    const params=JSON.stringify([d,family,releaseVersion]).replace(/\u2028|\u2029/g," ");
+    const png=await web.evaluateJavaScript("("+paint.toString()+")(..."+params+")",false);
     const img=Image.fromData(Data.fromBase64String(png));
     if(!img)throw Error("PNG");
     w.backgroundImage=img;
-    w.addSpacer();
-    // 底栏打开 Loon，其他位置交给脚本菜单。
-    if(d.status!=="设置"){
-      const row=w.addStack();
-      row.size=new Size(0,37);row.url="loon://";
-      row.addSpacer();const t=row.addText("LOON");t.textOpacity=0;t.font=Font.systemFont(16);row.addSpacer();
-    }
   } catch (_) {
-    // 当系统无法启动 WebView 时仍能显示核心读数。
-    w.setPadding(18,18,18,18);
-    const add=(s,n,c)=>{const t=w.addText(s);t.font=Font.semiboldSystemFont(n);t.textColor=new Color(c);t.lineLimit=1;t.minimumScaleFactor=.65;};
-    add("LOON_    "+d.mode+"    "+d.status,16,"#C4F8FF");w.addSpacer();
-    add(d.period,12,"#ADB8CC");add(d.month,32,"#27DFF8");
-    add("直连 "+d.md+"    代理 "+d.mp,14,"#ECB5FB");w.addSpacer();
-    add(d.node,14,"#C4F8FF");add("延迟 "+d.latency+"    本次 "+d.session,15,"#27DFF8");w.addSpacer();
-    add(["脚本","复写","MITM"].map((s,i)=>s+" "+(d.flags[i]==null?"—":d.flags[i]?"开":"关")).join("    "),13,"#C4F8FF");
-    add(d.time,11,"#ADB8CC");
+    fallback(w,d,family);
+    return w;
+  }
+  w.addSpacer();
+  if(family!=="small" && d.status!=="设置"){
+    const row=w.addStack();
+    row.size=new Size(0,family==="large"?32:25); row.url="loon://";
+    row.addSpacer(); const t=row.addText("ver: "+releaseVersion);
+    t.textOpacity=0; t.font=Font.systemFont(9); row.addSpacer();
   }
   return w;
 }
+
+
 async function main(){
-  let force=false;
+  let force=false, family=familyFor(config.widgetFamily);
   if(inApp){
     if(!read("token")){
       if(!await setup())return;
     }else{
       const a=new Alert();a.title="Loon Pulse";
       a.message="本月流量按本机采样累计，可能漏计两次刷新间已结束的会话。节点来自全局策略或分流匹配结果。";
-      for(const item of ["刷新并预览","重新测速并预览","连接与策略组","打开 Loon"])a.addAction(item);
+      for(const item of ["刷新并预览","重新测速并预览","连接与策略组","打开 Loon","预览小号","预览中号","预览大号"])a.addAction(item);
       a.addCancelAction("取消");
       const choice=await a.presentSheet();
       if(choice<0)return;
       if(choice===3){Safari.open("loon://");return;}
       if(choice===2&&!await setup())return;
+      if(choice>=4)family=["small","medium","large"][choice-4];
       force=choice===1;
     }
   }
@@ -375,9 +404,13 @@ async function main(){
         (/^(HTTP \d+|RPC|DATA|PORT)$/.test(e.message)?"\n"+e.message:""));
     }
   }
-  const w=await widget(model(record,issue));
+  const w=await widget(model(record,issue),family);
   Script.setWidget(w);
-  if(inApp)await w.presentLarge();
+  if(inApp){
+    if(family==="small")await w.presentSmall();
+    else if(family==="medium")await w.presentMedium();
+    else await w.presentLarge();
+  }
 }
 await main();
 Script.complete();
