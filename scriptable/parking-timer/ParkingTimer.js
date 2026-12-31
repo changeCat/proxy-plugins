@@ -3,7 +3,7 @@
 // icon-color: teal; icon-glyph: parking;
 // share-sheet-inputs: url, plain-text;
 
-const releaseVersion = "20261228135054"; // Set by stamp-version.cjs before pushing.
+const releaseVersion = "20261231103257"; // Set by stamp-version.cjs before pushing.
 const fm = FileManager.local();
 const file = fm.joinPath(fm.libraryDirectory(), "parking-timer-v1.json");
 const shortDisconnect = 60000;
@@ -707,10 +707,7 @@ function widget(state, error) {
     return w;
   }
   w.setPadding(small ? 7 : medium ? 5 : 14, 12, small || medium ? 4 : 8, 12);
-  const bg = new LinearGradient();
-  bg.colors = [new Color("#E6EFF6"), new Color("#FCFCFD")];
-  bg.locations = [0, 1];
-  w.backgroundGradient = bg;
+  w.backgroundColor = new Color("#FFFFFF");
   const ink = new Color("#182832");
   const muted = new Color("#475D68");
   const accent = new Color("#1C5F66");

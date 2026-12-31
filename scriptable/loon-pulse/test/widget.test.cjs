@@ -150,8 +150,15 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
       assert.equal(labels.filter(s=>s==="20.6GB").length,1);
       assert.equal(labels.filter(s=>s==="1.6GB").length,1);
       assert.doesNotMatch(labels.join(" "),/本次|连接用量/);
+      const nodeRow=nodes.find(n=>n.children?.some(c=>c.value==="39"));
+      assert.equal(nodeRow.axis,"row");
+      assert.equal(nodeRow.spacing,0);
+      const parts=nodeRow.children.filter(n=>n.font);
+      assert.deepEqual(parts.map(n=>n.value),[d.node.slice(0,-2),"39"]);
+      assert.equal(parts[1].minimumScaleFactor,1);
+      assert.equal(nodeRow.children.filter(n=>n.gap===null).length,family==="large"?2:0);
       if (family==="small") {
-        const index=tree.children.findIndex(n=>n.value?.endsWith("…39"));
+        const index=tree.children.indexOf(nodeRow);
         assert.ok(index>0);
         assert.equal(tree.children[index-1].gap,null);
         assert.equal(tree.children[index+1].gap,null);
@@ -160,7 +167,6 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
         assert.equal(text[slash-1].textColor.hex,"#00758B");
         assert.equal(text[slash+1].textColor.hex,"#8839AB");
       }
-      assert.ok(labels.some(s=>s.endsWith("…39")));
       assert.match(labels.join(" "),/本月已用/);
       assert.doesNotMatch(labels.join(" "),/起|本次连接|462 ?MB/);
       assert.doesNotMatch(labels.join(" "),/LOON_|脚本|复写|MITM/);
@@ -174,6 +180,22 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
         const arc=nodes.find(n=>n.backgroundImage).backgroundImage;
         assert.equal(arc.segments.length,2);
         assert.equal(arc.size.width,2*arc.size.height);
+      }
+    }
+  }
+});
+
+test("不同宽度下将完整节点名交给系统单行排版，保留旗帜、空格和线路编号", async () => {
+  for(const width of [320,375,390,430]) {
+    const {widget,model}=await renderAPI(width);
+    for(const node of ["🇸🇬 新加坡 IEPL 高速专线 Premium 008","🇭🇰 Hong Kong 低延迟专线".repeat(3),"专线 2","12345"]) {
+      for(const family of ["small","medium","large"]) {
+        const tree=widget({...model({},"设置"),node},family,Date.now());
+        const line=flatten(tree).find(n=>n.children?.some(t=>t.value && node.startsWith(t.value)));
+        const parts=line.children.filter(n=>n.font);
+        assert.equal(parts.map(t=>t.value).join(""),node);
+        assert.ok(parts.every(t=>t.lineLimit===1));
+        if(node.endsWith("008")) assert.equal(parts.at(-1).value," 008");
       }
     }
   }

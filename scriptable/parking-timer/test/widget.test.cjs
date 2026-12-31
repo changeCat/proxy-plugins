@@ -61,8 +61,9 @@ function phone() {
       Location: { setAccuracyToBest() {}, current: () => options.gps(), reverseGeocode: () => options.address() },
       Safari: { open: url => options.maps.push(url) }, Alert,
       DateFormatter: class { string(d) { return d.toISOString(); } },
-      ListWidget: Stack, LinearGradient: class {}, Size: class { constructor(width, height) { Object.assign(this, {width, height}); } },
-      Rect: class {}, DrawContext: class { drawImageInRect(img) { this.image = img; } getImage() { return this.image; } }, Color: class {},
+      ListWidget: Stack, Size: class { constructor(width, height) { Object.assign(this, {width, height}); } },
+      Rect: class {}, DrawContext: class { drawImageInRect(img) { this.image = img; } getImage() { return this.image; } },
+      Color: class { constructor(hex) { this.hex = hex; } },
       SFSymbol: { named: name => ({ image: name }) }, Font: { systemFont() {}, semiboldSystemFont() {} },
       URLScheme: { forRunningScript: () => "scriptable:///run?scriptName=ParkingTimer" },
       Script: { setWidget(w) { widget = w; }, setShortcutOutput(o) { output = o; }, complete() {} }
@@ -1060,6 +1061,15 @@ test("every family displays the selected car, with dedicated space in home scree
     const index = images.indexOf(car);
     assert.ok(index >= 0 && imageViews[index].imageSize.width >= minWidth, family);
     assert.ok(new URL(widget.url).searchParams.has("daddr"), family);
+  }
+});
+
+test("home screen backgrounds are pure white and lock screen accessories keep the system background", async () => {
+  const p = phone();
+  for (const family of ["small", "medium", "large", "extraLarge", "accessoryInline", "accessoryCircular", "accessoryRectangular"]) {
+    const { widget } = await p.run(null, null, "", family);
+    assert.equal(widget.backgroundGradient, undefined);
+    assert.equal(widget.backgroundColor?.hex, family.startsWith("accessory") ? undefined : "#FFFFFF");
   }
 });
 

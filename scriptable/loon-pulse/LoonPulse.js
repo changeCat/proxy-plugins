@@ -5,7 +5,7 @@
 // 在 Scriptable 中首次运行，输入本机 Loon MCP 端口和令牌。
 // 点击组件进入菜单，查看最新数据、重新测速或打开 Loon。
 // 仅连接 IPv4 回环地址，令牌单独存放在 Keychain。不会改写 Loon 设置。
-const releaseVersion = "20261231095431"; // 由 stamp-version.cjs 发布时更新
+const releaseVersion = "20261231103257"; // 由 stamp-version.cjs 发布时更新
 const KEY = "LoonPulse.v1.";
 const fm = FileManager.local();
 const cachePath = fm.joinPath(fm.libraryDirectory(), KEY + "stats.json");
@@ -294,19 +294,17 @@ function widget(d,family,nextRefresh) {
     const line=row(parent);text(line,title,px,label);
     line.addSpacer();text(line,value,numberSize,color,true,.81);
   }
-  function node(parent,limit,px,centered=false) {
-    // 长节点名优先保留末尾的线路编号，避免把整排文字压小。
-    const chars=Array.from(d.node.trim().replace(/\s+/g," "));
-    const units=s=>s.reduce((n,c)=>n+(/[^\x00-\xff]/.test(c) ? 1 : /[il .]/.test(c) ? .32 : .63),0);
-    let name=chars.join("");
-    if(units(chars)>limit){
-      const suffix=(name.match(/\d{1,5}$/)||[""])[0];
-      if(suffix)chars.splice(-suffix.length);
-      while(chars.length && units(chars)+1+suffix.length*.63>limit)chars.pop();
-      name=chars.join("").trimEnd()+"…"+suffix;
-    }
-    if(centered)center(parent,name,px,ink,false,.94);
-    else text(parent,name,px,ink,false,.94);
+  function node(parent,px) {
+    // 线路编号单独排版，名称由系统按整行剩余宽度缩放、截断。
+    const name=d.node.trim().replace(/\s+/g," ");
+    const suffix=name.match(/ ?\d{1,5}$/);
+    const line=row(parent);
+    if(large)line.addSpacer();
+    if(suffix && suffix.index>0){
+      text(line,name.slice(0,suffix.index),px,ink,false,.94);
+      text(line,suffix[0],px,ink,false,1);
+    }else text(line,name,px,ink,false,.94);
+    if(large)line.addSpacer();
   }
   function header(parent) {
     const line=row(parent);
@@ -388,7 +386,7 @@ function widget(d,family,nextRefresh) {
   if(small) {
     header(w);
     w.addSpacer();
-    node(w,narrow?10:11,narrow?11:11.5);
+    node(w,narrow?11:11.5);
     w.addSpacer();
     const usage=row(w);
     text(usage,d.usage,narrow?12:12.5,label,false,.83);
@@ -416,7 +414,7 @@ function widget(d,family,nextRefresh) {
     const right=column(body);
     right.size=new Size(narrow?132:151,0);
     header(right);right.addSpacer(narrow?11:14);
-    node(right,narrow?9:10,14);
+    node(right,14);
     right.addSpacer(narrow?11:15);
     pair(right,"节点延迟",d.latency,13,narrow?17:19,cyan);
     right.addSpacer(3);
@@ -424,7 +422,7 @@ function widget(d,family,nextRefresh) {
   }else{
     header(w);w.addSpacer();
     gauge(w,narrow?194:218);
-    w.addSpacer(7);node(w,narrow?14:16,18,true);
+    w.addSpacer(7);node(w,18);
     w.addSpacer();
     const keys=row(w);
     keys.addSpacer();key(keys,"直连",d.md,cyan,16);
