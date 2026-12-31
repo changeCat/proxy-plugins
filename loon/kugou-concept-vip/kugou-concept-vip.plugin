@@ -1,5 +1,5 @@
 #!name = 酷狗概念版每日 VIP
-#!desc = 每半小时在本机检查，距上次领取满 24 小时后核对记录并领取 VIP
+#!desc = 使用概念版时检查领取时间，每 2 小时定时兜底，满 24 小时再领取 VIP
 #!author = changeCat
 #!icon = https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/90/f1/b6/90f1b635-3ac5-777b-5ff9-a3b4444f526c/AppIconGlass-0-0-1x_U007epad-0-1-0-85-220.png/512x512bb.jpg
 #!homepage = https://github.com/changeCat/proxy-plugins/tree/main/loon/kugou-concept-vip
@@ -9,17 +9,19 @@
 #!type = normal
 
 [Argument]
-refresh_enabled = switch,true,tag=后台凭证更新,desc=打开概念版时从普通请求验证新Token并更新已有配置；会产生运行记录，无需进入VIP页面
+refresh_enabled = switch,true,tag=后台凭证更新,desc=同账号同设备的新凭证通过 VIP 记录查询后自动更新。关闭后也会停用 App 触发检查
 capture_enabled = switch,false,tag=重新捕获配置,desc=首次打开VIP记录页会自动配置。换账号或修复已有配置时才需开启
 enabled = switch,false,tag=启用自动领取,desc=保存配置后开启即可按时领取；关闭时仍可手动领取
-cron = input,"*/30 * * * *",tag=检查时间,desc=默认每半小时本地检查一次，未到期不联网；旧版请将原值改为 */30 * * * *
+app_check = switch,true,tag=使用 App 时检查,desc=需同时开启自动领取和后台凭证更新。匹配普通请求后检查，到期才领取
+cron = input,"0 */2 * * *",tag=兜底检查时间,desc=默认每 2 小时定时检查一次。旧版请将原值改为 0 */2 * * *
 
 [Script]
-request if ${url} ~= /^https:\/\/gateway\.kugou\.com\/(?!youth\/v1\/(?:activity\/get_month_vip_record|recharge\/receive_vip_listen_song)(?:[?#]|$))/i && (${url} ~= /[?&]appid=3114(?:&|$)/i || ${request.header['appid']} == "3114" || ${request.header['Authorization']} ~= /(?:^|[;&\s])appid=3114(?:[;&\s]|$)/i || ${request.header['Cookie']} ~= /(?:^|[;&\s])appid=3114(?:[;&\s]|$)/i) && (${url} ~= /[?&](?:token|clienttoken)=[^&]+/i || ${request.header['Cookie']} ~= /(?:^|[;&\s])(?:token|clienttoken)=/i || ${request.header['Authorization']} ~= /(?:^|[;&\s])(?:token|clienttoken)=/i) then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js", "refresh") with enable=${refresh_enabled}, tag="酷狗后台凭证更新", timeout=20
-response if ${url} ~= /^https:\/\/gateway\.kugou\.com\/youth\/v1\/(?:activity\/get_month_vip_record|recharge\/receive_vip_listen_song)(?:[?#]|$)/i && (${request.method} == "GET" || ${request.method} == "POST") && ${response.status} == 200 then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/capture.js", "${capture_enabled}") with tag="酷狗签到配置捕获", requires_body=true, timeout=20
-cron ${cron} then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js") with enable=${enabled}, tag="酷狗每日 VIP", timeout=120
-generic then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js", "manual") with tag="手动核对并领取 VIP", timeout=120
-generic then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js", "query") with tag="仅查询 VIP 记录", timeout=60
+response if ${url} ~= /^https:\/\/gateway\.kugou\.com\/(?!youth\/v1\/(?:activity\/get_month_vip_record|recharge\/receive_vip_listen_song)(?:[?#]|$))/i && (${url} ~= /[?&]appid=3114(?:&|$)/i || ${request.header['appid']} == "3114" || ${request.header['Authorization']} ~= /(?:^|[;&\s])appid=3114(?:[;&\s]|$)/i || ${request.header['Cookie']} ~= /(?:^|[;&\s])appid=3114(?:[;&\s]|$)/i) && (${url} ~= /[?&](?:token|clienttoken)=[^&]+/i || ${request.header['Cookie']} ~= /(?:^|[;&\s])(?:token|clienttoken)=/i || ${request.header['Authorization']} ~= /(?:^|[;&\s])(?:token|clienttoken)=/i) && ${response.status} == 200 then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js?v=2", {${enabled}, ${app_check}, ${refresh_enabled}}) with enable=${refresh_enabled}, tag="酷狗凭证更新与到期检查", timeout=10
+response if ${url} ~= /^https:\/\/gateway\.kugou\.com\/youth\/v1\/(?:activity\/get_month_vip_record|recharge\/receive_vip_listen_song)(?:[?#]|$)/i && (${request.method} == "GET" || ${request.method} == "POST") && ${response.status} == 200 then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/capture.js?v=2", "${capture_enabled}") with tag="酷狗签到配置捕获", requires_body=true, timeout=20
+cron ${cron} then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js?v=2") with enable=${enabled}, tag="酷狗每日 VIP", timeout=120
+generic then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js?v=2", "manual") with tag="手动核对并领取 VIP", timeout=120
+generic then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js?v=2", "query") with tag="仅查询 VIP 记录", timeout=60
+generic then script("https://raw.githubusercontent.com/changeCat/proxy-plugins/main/loon/kugou-concept-vip/claim.js?v=2", "status") with tag="查看签到状态", timeout=10
 
 [MitM]
 hostname = *.kugou.com

@@ -1,15 +1,20 @@
-/* global $httpClient, $persistentStore, $notification, $done, $argument, $request, console, setTimeout */
+/* global $httpClient, $persistentStore, $notification, $done, $argument, $request, $response, console, setTimeout */
 (function () {
   "use strict";
   var AUTH_KEY = "kgcv.auth.v1";
   var NATIVE_KEY = "kgcv.native.v1";
   var STATE_KEY = "kgcv.claim.v1";
   var REFRESH_KEY = "kgcv.refresh.v1";
+  var CHECK_KEY = "kgcv.check.v1";
+  var APP_KEY = "kgcv.app.v1";
   var DAY = 24 * 60 * 60 * 1000;
-  var CHECK_INTERVAL = 30 * 60 * 1000;
+  var COOLDOWN_RETRY = 30 * 60 * 1000;
+  var APP_INTERVAL = 10 * 60 * 1000;
   var action = typeof $argument === "undefined" ? "" : $argument;
   var manual = action === "manual";
   var queryOnly = action === "query";
+  var fromApp = typeof $request !== "undefined" && !!$request;
+  var appAuto = fromApp && action && action.enabled === true && action.app_check === true;
   var SALT = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA";
   var BASE_URL = "https://gateway.kugou.com";
   function read(key) {
@@ -67,6 +72,56 @@
       $persistentStore.write(JSON.stringify({ date: todayLocal(), reason: reason }), key);
     }
     notify(message);
+  }
+  function forAccount(key, userid) {
+    var saved = read(key);
+    return saved && saved.userid === userid ? saved : { userid: userid };
+  }
+  function isCurrent(auth) {
+    var current = read(NATIVE_KEY);
+    var id = current && current.identity;
+    return id && id.userid === auth.userid && id.mid === auth.mid && id.token === auth.token;
+  }
+  function saveCheck(auth, failure, expired) {
+    if (!isCurrent(auth)) return;
+    var check = forAccount(CHECK_KEY, auth.userid);
+    check.at = Date.now();
+    check.failure = failure || "";
+    if (expired) check.paused = true;
+    if (!failure) {
+      check.verifiedAt = check.at;
+      check.paused = false;
+    }
+    write(CHECK_KEY, check);
+  }
+  function loginExpired(result) {
+    if (!result || ok(result)) return false;
+    var text = result.error_msg || result.errmsg || result.msg || result.message || result.error;
+    return typeof text === "string" && /(?:登录(?:状态|信息|凭证)?|token|会话|凭证)\s*(?:已)?(?:过期|失效)|请重新登录|未登录|(?:token|session)\s+(?:has\s+)?expired/i.test(text);
+  }
+  function pause(auth) {
+    saveCheck(auth, "登录凭证失效", true);
+    warn("expired", "自动领取已暂停。请打开概念版，按 App 提示登录。若未自动恢复，请在插件查看签到状态。");
+  }
+  function showStatus(native) {
+    var userid = native.identity.userid;
+    var check = forAccount(CHECK_KEY, userid);
+    var app = forAccount(APP_KEY, userid);
+    var state = forAccount(STATE_KEY, userid);
+    var refresh = forAccount(REFRESH_KEY, userid);
+    var lines = [
+      "上次领取：" + (state.claimedAt ? localTime(state.claimedAt) : state.status === "confirmed" ? state.date : "暂无准确时间"),
+      "凭证：" + (check.paused ? "已失效，暂停自动领取" : check.verifiedAt ? "上次验证通过 " + localTime(check.verifiedAt) : "尚无验证记录"),
+      "App 触发检查：" + (app.at ? localTime(app.at) : "暂无记录")
+    ];
+    if (state.status === "confirmed" && nextHint(state)) lines.push(nextHint(state));
+    if (state.status === "cooldown") lines.push("冷却后可复查：" + localTime(state.retryAt));
+    if (uncertain(state, userid, todayLocal())) lines.push("上次提交待确认，暂不重复领取。");
+    if (check.failure) lines.push("最近异常：" + check.failure + " " + localTime(check.at));
+    if ((!check.verifiedAt || refresh.at > check.verifiedAt) &&
+        (refresh.status === "rejected" || refresh.status === "network_failed")) lines.push("新凭证未通过验证，保留原配置。");
+    if (check.paused) lines.push("仍未恢复时，开启“重新捕获配置”，打开 VIP 领取记录页后关闭。");
+    notify(lines.join("\n"));
   }
 
   // RFC 1321 MD5 for captured request signing profiles.
@@ -255,18 +310,17 @@
     ["User-Agent", "Content-Type"].forEach(function (k) { if (config.headers && config.headers[k]) headers[k] = config.headers[k]; });
     var options = { url: BASE_URL + path + "?" + Object.keys(params).map(function (k) {
       return encodeURIComponent(k) + "=" + encodeURIComponent(params[k]);
-    }).join("&"), headers: headers, timeout: 15000, insecure: false };
+    }).join("&"), headers: headers, timeout: fromApp ? 3000 : 15000, insecure: false };
     if (method === "POST") options.body = body;
     return new Promise(function (resolve, reject) {
       $httpClient[method.toLowerCase()](options, function (error, response, data) {
+        if (!error && response && Number(response.status) === 401) { reject(new Error("AUTH")); return; }
         if (error || !response || Number(response.status) !== 200) { reject(new Error("请求失败")); return; }
         try { resolve(JSON.parse(String(data))); } catch (_) { reject(new Error("响应格式无效")); }
       });
     });
   }
-  // Listen to ordinary App traffic, then validate a replacement token with a read-only
-  // Web query. Keep the proven endpoint/device configuration; never learn it from
-  // another app, account, or device, and never submit a claim from an HTTP hook.
+  // Use the existing same-account Web session. Older "refresh" rules stay read-only.
   async function refreshFromRequest() {
     if (typeof $request === "undefined" || !$request) return;
     var url = String($request.url || "");
@@ -302,24 +356,28 @@
     var appid = source.appid || header("appid");
     var mid = source.mid || source.kugou_api_mid || header("mid");
     if (appid !== "3114" || auth.appid !== appid || userid !== auth.userid || !mid || mid !== auth.mid ||
-        !/^[^\s;&]{8,512}$/.test(token) || token === auth.token) return;
+        !/^[^\s;&]{8,512}$/.test(token)) return;
+    if (token === auth.token) {
+      if (appAuto) await checkFromApp(native);
+      return;
+    }
     var previous = read(REFRESH_KEY);
     var now = Date.now();
     // A burst of startup requests gets at most one validation per minute, even on failure.
-    if (previous && now - Number(previous.at) < 60000) return;
-    write(REFRESH_KEY, { at: now, status: "checking" });
+    if (previous && (!previous.userid || previous.userid === userid) && now - Number(previous.at) < 60000) return;
+    write(REFRESH_KEY, { userid: userid, at: now, status: "checking" });
     var candidate = JSON.parse(JSON.stringify(native));
     candidate.identity.token = token;
     candidate.record.params.token = token;
-    var response;
-    try { response = await nativeRequest(candidate.record, "record", candidate.identity, todayLocal()); }
-    catch (_) { write(REFRESH_KEY, { at: now, status: "network_failed" }); return; }
+    var response, day = todayLocal();
+    try { response = await nativeRequest(candidate.record, "record", candidate.identity, day); }
+    catch (e) { write(REFRESH_KEY, { userid: userid, at: now, status: e.message === "AUTH" ? "rejected" : "network_failed" }); return; }
     if (!ok(response)) {
-      write(REFRESH_KEY, { at: now, status: "rejected", code: code(response) }); return;
+      write(REFRESH_KEY, { userid: userid, at: now, status: "rejected", code: code(response) }); return;
     }
     // A different login/capture may have completed while the query was in flight.
     if (JSON.stringify(read(NATIVE_KEY)) !== JSON.stringify(native)) {
-      write(REFRESH_KEY, { at: now, status: "changed" }); return;
+      write(REFRESH_KEY, { userid: userid, at: now, status: "changed" }); return;
     }
     if (candidate.claim) {
       if (!candidate.claim.params || candidate.claim.params.token !== auth.token) return;
@@ -327,11 +385,26 @@
     }
     candidate.refreshedAt = new Date().toISOString();
     write(NATIVE_KEY, candidate);
-    write(REFRESH_KEY, { at: now, status: "updated" });
-    $notification.post("酷狗概念版", "登录凭证已更新", "新凭证已通过查询验证，原领取配置已保留。下次定时任务会使用新凭证，无需进入 VIP 页面。");
+    write(REFRESH_KEY, { userid: userid, at: now, status: "updated" });
+    saveCheck(candidate.identity);
+    $notification.post("酷狗概念版", "登录凭证已更新", "新凭证已通过 VIP 记录查询验证，原领取配置已保留。");
+    if (appAuto && day === todayLocal()) await checkFromApp(candidate, response);
   }
 
-  async function runNative(native) {
+  async function checkFromApp(native, verifiedRecord) {
+    var userid = native.identity.userid, now = Date.now();
+    var last = forAccount(APP_KEY, userid);
+    // Reserve this check before any asynchronous call so a burst of requests cannot fan out.
+    if (blocked(read(STATE_KEY), userid, todayLocal()) || forAccount(CHECK_KEY, userid).paused) {
+      if (!last.at || now - last.at >= APP_INTERVAL) write(APP_KEY, { userid: userid, at: now });
+      return;
+    }
+    if (!verifiedRecord && now >= last.attemptedAt && now - last.attemptedAt < APP_INTERVAL) return;
+    write(APP_KEY, { userid: userid, at: now, attemptedAt: now });
+    await runNative(native, verifiedRecord);
+  }
+
+  async function runNative(native, verifiedRecord) {
     var auth = native.identity;
     if (!auth || auth.appid !== "3114" || !/^[1-9]\d{0,19}$/.test(auth.userid || "") ||
         !/^[^\s;&]{8,512}$/.test(auth.token || "") || !/^[A-Za-z0-9._~-]{6,128}$/.test(auth.mid || "") ||
@@ -347,23 +420,33 @@
     var today = todayLocal();
     var state = read(STATE_KEY);
     if (blocked(state, auth.userid, today)) return;
+    if (!manual && !queryOnly && forAccount(CHECK_KEY, auth.userid).paused) return;
     console.log("使用 App 已验签配置：月度查询=" + native.record.algorithm + "；appid=" + auth.appid + "；clientver=" + auth.clientver +
       "；uuid/srcappid 已保留；领取配置=" + (native.claim ? "已保存" : "尚未保存"));
-    var record;
-    try { record = await nativeRequest(native.record, "record", auth, today); }
-    catch (_) { warn("network", "App 配置的月度记录查询失败，本次未领取。"); return; }
+    var record = verifiedRecord;
+    if (!record) {
+      try { record = await nativeRequest(native.record, "record", auth, today); }
+      catch (e) {
+        if (!isCurrent(auth)) return;
+        if (e.message === "AUTH") { pause(auth); return; }
+        saveCheck(auth, "查询请求失败");
+        warn("network", "App 配置的月度记录查询失败，本次未领取。"); return;
+      }
+    }
+    if (!isCurrent(auth)) return;
+    if (loginExpired(record)) { pause(auth); return; }
     var before = recordState(record, today);
     if (before.status === "unknown") {
+      saveCheck(auth, ok(record) ? "未识别记录格式" : "记录查询被拒绝");
       if (ok(record)) warn("format", "App 配置查询成功，但记录结构尚未识别，本次未领取。");
       else warn("query-" + code(record), "App 配置查询被拒绝：" + failureDetail(record, auth) + "。若登录已失效，请开启后台凭证更新并打开概念版；App 要求登录时先重新登录。");
       return;
     }
+    if (!verifiedRecord) saveCheck(auth);
     if (queryOnly) { notify("App 配置查询成功：" + (before.status === "claimed" ? "今天已领取" : "今天未领取") + "。本次仅查询。"); return; }
     // An App claim or another run may have completed while the query was in flight.
     state = read(STATE_KEY);
     if (today !== todayLocal() || blocked(state, auth.userid, today)) return;
-    var active = read(NATIVE_KEY);
-    if (!active || !active.identity || active.identity.userid !== auth.userid) return;
     if (before.status === "claimed" || (before.latest + DAY > Date.now() && !uncertain(state, auth.userid, today))) {
       var confirmed = { userid: auth.userid, date: before.status === "claimed" ? today : todayLocal(before.latest), status: "confirmed" };
       if (before.latest && todayLocal(before.latest) === confirmed.date) confirmed.claimedAt = before.latest;
@@ -392,18 +475,30 @@
         params: Object.assign({}, auth, { source_id: "90139", receive_day: today }),
         body: "", timeUnit: native.record.timeUnit,
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        source: manual ? "manual" : "cron"
+        source: manual ? "manual" : fromApp ? "app" : "cron"
       };
       if (native.record.headers && native.record.headers["User-Agent"]) claimConfig.headers["User-Agent"] = native.record.headers["User-Agent"];
       console.log("今天未领取，使用已保存的 Web 会话首次领取。");
     }
+    var priorState = state || null;
     var pending = { userid: auth.userid, date: today, status: "uncertain", attemptedAt: Date.now() };
+    if (state && state.userid === auth.userid && state.claimedAt) pending.claimedAt = state.claimedAt;
     write(STATE_KEY, pending);
-    var result;
+    var result, requestError;
     try { result = await nativeRequest(claimConfig, "claim", auth, today); }
-    catch (_) { notify("领取请求未确认。24 小时内仅复查远端记录，不重复提交。"); return; }
+    catch (e) { requestError = e; }
     state = read(STATE_KEY);
     if (!state || state.userid !== auth.userid || state.status !== "uncertain" || state.attemptedAt !== pending.attemptedAt) return;
+    if ((requestError && requestError.message === "AUTH") || loginExpired(result)) {
+      // A definite authentication rejection did not grant VIP. Keep the previous claim time.
+      if (isCurrent(auth)) pause(auth);
+      write(STATE_KEY, priorState);
+      return;
+    }
+    if (requestError) {
+      saveCheck(auth, "领取请求未确认");
+      notify("领取请求未确认。24 小时内仅复查远端记录，不重复提交。"); return;
+    }
     if (ok(result)) {
       var success = { userid: auth.userid, date: todayLocal(), status: "confirmed", claimedAt: Date.now() };
       write(STATE_KEY, success);
@@ -424,18 +519,31 @@
       }
       notify("当天 VIP 领取请求成功。" + hint);
     } else if (isCooldown(result)) {
-      var retryAt = Date.now() + CHECK_INTERVAL;
-      write(STATE_KEY, { userid: auth.userid, date: today, status: "cooldown", retryAt: retryAt });
+      var retryAt = Date.now() + COOLDOWN_RETRY;
+      write(STATE_KEY, { userid: auth.userid, date: today, status: "cooldown", retryAt: retryAt, claimedAt: pending.claimedAt });
       if (manual) notify("尚未到领取时间，" + localTime(retryAt) + " 后可再核对。");
-    } else notify("领取未确认：" + failureDetail(result, auth) + "。24 小时内不会重复提交。");
+    } else {
+      saveCheck(auth, "领取结果不明确");
+      notify("领取未确认：" + failureDetail(result, auth) + "。24 小时内不会重复提交。");
+    }
   }
 
   async function run() {
-    if (action === "refresh") { await refreshFromRequest(); return; }
+    if (fromApp) {
+      if (action === "refresh" || (action && action.refresh_enabled === true &&
+          typeof $response !== "undefined" && $response && Number($response.status) === 200)) await refreshFromRequest();
+      return;
+    }
+    if (action === "refresh" || (action && typeof action === "object")) return;
     var native = read(NATIVE_KEY);
+    if (action === "status") {
+      if (native && native.identity) showStatus(native);
+      else notify("尚未保存签到配置，请先打开 VIP 领取记录页。");
+      return;
+    }
     if (!manual && !queryOnly && native && native.identity) {
       var state = read(STATE_KEY);
-      // Avoid missing the half-hour slot because yesterday's response arrived a few seconds after cron.
+      // Avoid missing the next cron slot because yesterday's response arrived a few seconds late.
       if (state && state.userid === native.identity.userid) {
         var remaining = nextTime(state) - Date.now();
         if (remaining > 0 && remaining <= 45000 && typeof setTimeout === "function") {
@@ -449,7 +557,7 @@
   }
 
   run().catch(function (_) {
-    if (action === "refresh") console.log("后台凭证更新未完成；未输出原始请求数据。");
+    if (fromApp) console.log("App 触发检查未完成，未输出原始请求数据。");
     else warn("script", "脚本执行异常，请查看 Loon 状态并核对领取记录。");
   }).then(function () { if (typeof $request !== "undefined" && $request) $done({}); else $done(); });
 }());

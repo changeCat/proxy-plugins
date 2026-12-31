@@ -173,6 +173,11 @@
       timeUnit: params.clienttime.length === 13 ? "ms" : "s", headers: headers, verifiedAt: new Date().toISOString() };
     if (!$persistentStore.write(JSON.stringify(previous), NATIVE_KEY)) return "配置保存失败";
     $persistentStore.write(JSON.stringify(identity), "kgcv.auth.v1");
+    // A successful verified VIP query also restores a paused session after explicit recapture.
+    if (kind === "record") {
+      var nowVerified = Date.now();
+      $persistentStore.write(JSON.stringify({ userid: identity.userid, verifiedAt: nowVerified, at: nowVerified }), "kgcv.check.v1");
+    }
     var ready = previous.record && (previous.record.algorithm === "Web" || previous.claim);
     var message = ready ? "可以手动领取，也可以开启自动领取。" :
       previous.record ? "请在酷狗 App 中领取一次 VIP 以完成配置。" : "请打开酷狗概念版 VIP 领取记录页。";

@@ -33,7 +33,7 @@ function run(file, { data = new Map(), request, response, argument, replies = []
     if (onRequest) onRequest(method, options);
     const next = replies.shift();
     assert.ok(next, 'unexpected network request');
-    queueMicrotask(() => callback(next.error, { status: 200 }, JSON.stringify(next.body)));
+    queueMicrotask(() => callback(next.error, { status: next.httpStatus ?? 200 }, JSON.stringify(next.body)));
   };
   vm.runInNewContext(fs.readFileSync(path.join(project, file), 'utf8'), {
     ...clock, $request: request, $response: response, $argument: argument,
@@ -467,9 +467,11 @@ async function check(data, now, replies = [], argument) {
   return result;
 }
 
-test('half-hour cron skips all premature checks after a manual claim, including across New Year', async () => {
+test('two-hour fallback and custom schedules skip premature checks across New Year', async () => {
   const plugin = fs.readFileSync(path.join(project, 'kugou-concept-vip.plugin'), 'utf8');
-  assert.ok(plugin.includes('cron = input,"*/30 * * * *"'));
+  assert.ok(plugin.includes('cron = input,"0 */2 * * *"'));
+  assert.match(plugin, /response if .*claim\.js\?v=2", \{\$\{enabled\}, \$\{app_check\}, \$\{refresh_enabled\}\}/);
+  assert.match(plugin, /generic then script\(.+claim\.js\?v=2", "status"\)/);
   const data = new Map(); await learn(data).finished;
   const first = await check(data, at(31, 14, 20), [records(), success], 'manual');
   assert.match(first.notices.at(-1)[2], /下次可领取时间约为 2027-01-01 14:20:00/);
@@ -572,4 +574,113 @@ test('recurring query failure sends one warning, then recovers on the next succe
   assert.equal((await check(data, at(30, 6), [{ error: 'timeout' }])).notices.length, 1);
   assert.equal((await check(data, at(30, 6, 30), [{ error: 'timeout' }])).notices.length, 0);
   assert.deepEqual((await check(data, at(30, 7), [records(), success])).methods, ['GET', 'POST']);
+});
+
+async function app(data, now, replies = [], options = {}) {
+  const request = startupRequest({ token: identity.token, ...options.person });
+  const result = run('claim.js', { data, now, replies, request,
+    response: { status: options.httpStatus ?? 200 },
+    argument: { enabled: true, refresh_enabled: true, app_check: true, ...options.flags } });
+  assert.deepEqual(Object.keys(await result.finished), []);
+  result.methods = result.calls.map(c => c.method);
+  return result;
+}
+
+test('App checks reuse the existing account and avoid waiting or starting a new check during track changes', async () => {
+  const data = new Map(); await learn(data).finished;
+  await check(data, at(30, 14, 20), [records(), success], 'manual');
+  const early = await app(data, at(31, 14, 19, 55));
+  assert.deepEqual([early.calls, early.waits, early.notices], [[], [], []]);
+  const results = await Promise.all(Array.from({ length: 8 }, () =>
+    app(data, at(31, 14, 21), [records(), success])));
+  const calls = results.flatMap(r => r.calls);
+  assert.deepEqual(calls.map(c => c.method), ['GET', 'POST']);
+  assert.ok(calls.every(c => c.options.timeout === 3000));
+  assert.deepEqual((await check(data, at(31, 16))).methods, []);
+});
+
+test('expired login pauses cron, then a validated same-account App update resumes with a single query', async () => {
+  for (const expired of [{ httpStatus: 401 }, { body: { status: 0, msg: '登录状态已过期，请重新登录' } }]) {
+    const data = new Map(); await learn(data).finished;
+    const failed = await check(data, at(30, 6), [expired]);
+    assert.match(failed.notices[0][2], /暂停/);
+    assert.deepEqual((await check(data, at(30, 8))).calls, []);
+    assert.deepEqual((await app(data, at(30, 9))).calls, []);
+    const report = await check(data, at(30, 9), [], 'status');
+    assert.deepEqual(report.methods, []);
+    assert.match(report.notices[0][2], /已失效/);
+    const person = { token: 'NEW-PRIVATE-TOKEN' };
+    const resumed = await app(data, at(30, 9, 1), [records(), success], { person });
+    assert.deepEqual(resumed.methods, ['GET', 'POST']);
+    assert.equal(JSON.parse(data.get(nativeKey)).identity.token, person.token);
+    const status = await check(data, at(30, 10), [], 'status');
+    assert.deepEqual(status.methods, []);
+    assert.match(status.notices[0][2], /验证通过.*\n.*\n.*2026-12-31 09:01:00/);
+    assert.doesNotMatch(JSON.stringify([resumed.logs, resumed.notices, status.notices]), /PRIVATE|12345678/);
+  }
+});
+
+test('App and cron both stop after explicit claim authentication rejection, with no false 24-hour lock', async () => {
+  const data = new Map(); await learn(data).finished;
+  const rejected = await app(data, at(30, 8), [records(), { body: { status: 0, error_msg: 'token失效' } }]);
+  assert.deepEqual(rejected.methods, ['GET','POST']);
+  assert.deepEqual((await check(data, at(30, 10))).calls, []);
+  const failed = await app(data, at(30, 10, 1), [{ httpStatus: 401 }], { person: { token: 'UNUSABLE-PRIVATE' } });
+  assert.deepEqual(failed.methods, ['GET']);
+  assert.equal(JSON.parse(data.get(nativeKey)).identity.token, identity.token);
+  assert.deepEqual((await check(data, at(30, 12))).calls, []);
+  await learn(data,'record',{ argument: 'true', now: at(30, 12, 1) }).finished;
+  assert.deepEqual((await check(data, at(30, 14), [records(), success])).methods, ['GET','POST']);
+});
+
+test('switches keep refresh independent of automatic claim and ignore unrelated App responses', async () => {
+  for (const flags of [{ enabled: false }, { app_check: false }]) {
+    const data = new Map(); await learn(data).finished;
+    assert.deepEqual((await app(data, at(30, 7), [], { flags })).calls, []);
+    const update = await app(data, at(30, 8), [records()], { flags, person: { token: 'NEW-PRIVATE-TOKEN' } });
+    assert.deepEqual(update.methods, ['GET']);
+    assert.equal(data.has(stateKey), false);
+  }
+  for (const options of [{ flags: { refresh_enabled: false } }, { httpStatus: 403 },
+    { person: { userid: '87654321' } }, { person: { mid: 'OTHER-DEVICE' } }]) {
+    const data = new Map(); await learn(data).finished;
+    const before = Array.from(data);
+    assert.deepEqual((await app(data, at(30, 9), [], options)).calls, []);
+    assert.deepEqual(Array.from(data), before);
+  }
+});
+
+test('temporary App check failure is throttled and manual read-only verification can restore cron', async () => {
+  const data = new Map(); await learn(data).finished;
+  await app(data, at(30, 8), [{ error: 'timeout' }]);
+  assert.deepEqual((await app(data, at(30, 8, 1))).methods, []);
+  assert.deepEqual((await app(data, at(30, 8, 10), [{ httpStatus: 401 }])).methods, ['GET']);
+  assert.deepEqual((await check(data, at(30, 10))).methods, []);
+  assert.deepEqual((await check(data, at(30, 11), [records()], 'query')).methods, ['GET']);
+  assert.equal(data.has(stateKey), false);
+  assert.deepEqual((await check(data, at(30, 12), [records(), success])).methods, ['GET', 'POST']);
+});
+
+test('renewing credentials during cooldown never submits and cannot move the due time', async () => {
+  const data = new Map(); await learn(data).finished;
+  await check(data, at(30, 14, 20), [records(), success]);
+  const saved = data.get(stateKey);
+  const person = { token: 'VALID-NEW-PRIVATE' };
+  const refreshed = await app(data, at(31, 9), [records()], { person });
+  assert.deepEqual(refreshed.methods, ['GET']);
+  assert.equal(data.get(stateKey), saved);
+  const due = await app(data, at(31, 14, 20), [records(), success], { person });
+  assert.deepEqual(due.methods, ['GET','POST']);
+});
+
+test('concurrent App and fallback checks share the claim guard, including when the request times out', async () => {
+  const data = new Map(); await learn(data).finished;
+  const replies = () => [records(), { error: 'timeout' }];
+  const [first, second] = await Promise.all([
+    app(data, at(30, 8), replies()), check(data, at(30, 8), replies())
+  ]);
+  assert.equal([...first.methods,...second.methods].filter(m=>m==='POST').length,1);
+  assert.equal(JSON.parse(data.get(stateKey)).status,'uncertain');
+  assert.deepEqual((await check(data, at(30, 10), [records()])).methods,['GET']);
+  assert.deepEqual((await app(data, at(30, 12))).methods,[]);
 });
