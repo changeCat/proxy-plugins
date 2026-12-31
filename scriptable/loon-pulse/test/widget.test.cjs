@@ -115,6 +115,7 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
   const calls = [];
   const mock = {
     init:async()=>{},
+    close:async()=>{},
     async call(name) {
       calls.push(name);
       if (name === "status") return {flowMode:"rule",startedAt:Date.now(),traffic:{directBytes:2000,proxyBytes:1000}};
@@ -132,7 +133,11 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
   for (const width of [375,390]) {
     const {widget,releaseVersion} = await renderAPI(width);
     for (const family of ["small","medium","large"]) {
-      const tree = widget({...d,month:"22.2 GB",md:"20.6GB",mp:"1.6GB",share:20.6/22.2},family);
+      const next=Date.now()+1800000;
+      const tree = widget({...d,month:"22.2 GB",md:"20.6GB",mp:"1.6GB",share:20.6/22.2},family,next);
+      assert.equal(+tree.refreshAfterDate,next);
+      assert.equal(tree.backgroundColor.hex,"#FFFFFF");
+      assert.equal(tree.backgroundGradient,undefined);
       const nodes = flatten(tree);
       const text = nodes.filter(n=>n.font);
       const labels = text.map(n=>n.value);
@@ -152,8 +157,8 @@ test("三种桌面尺寸使用原生文字，只有半圆是图像", async () =>
         assert.equal(tree.children[index+1].gap,null);
         const slash = labels.indexOf("/");
         assert.deepEqual(labels.slice(slash-1,slash+2),["20.6GB","/","1.6GB"]);
-        assert.equal(text[slash-1].textColor.hex,"#46EAFC");
-        assert.equal(text[slash+1].textColor.hex,"#F39AFF");
+        assert.equal(text[slash-1].textColor.hex,"#00758B");
+        assert.equal(text[slash+1].textColor.hex,"#8839AB");
       }
       assert.ok(labels.some(s=>s.endsWith("…39")));
       assert.match(labels.join(" "),/本月已用/);
@@ -178,9 +183,154 @@ test("首次配置、零流量、全代理和全直连均保留文字", async ()
   const {widget,model} = await renderAPI(390);
   for(const family of ["small","medium","large"]) {
     for(const share of [null,0,1]){
-      const tree=widget({...model({},"设置"),share},family);
+      const tree=widget({...model({},"设置"),share},family,Date.now()+1800000);
       assert.ok(flatten(tree).some(n=>n.value==="Loon"));
       assert.ok(flatten(tree).some(n=>n.value==="点按配置 Loon MCP"));
     }
   }
+});
+
+// 每次运行都重新装载脚本，仅保留各尺寸共享的本地文件和钥匙串。
+function device() {
+  const keys=new Map([["LoonPulse.v1.token","test"]]);
+  const state={now:Date.now(),keys,requests:[],node:"A",session:true};
+  const env=environment();
+  env.Date=class extends Date {static now(){return state.now;}};
+  env.FileManager.local=()=>({
+    libraryDirectory:()=>"",joinPath:()=>"cache",
+    readString:()=>state.cache,writeString:(_,data)=>{state.cache=data;}
+  });
+  env.Keychain={contains:k=>keys.has(k),get:k=>keys.get(k),set:(k,v)=>keys.set(k,v),remove:k=>keys.delete(k)};
+  env.Alert=class {
+    addTextField(){return {setNumberPadKeyboard(){}};}
+    addSecureTextField(){} addAction(){} addCancelAction(){}
+    async presentAlert(){return 0;}
+    textFieldValue(i){return ["9270","","",state.input][i];}
+  };
+  env.Request=class {
+    constructor(url){this.url=url;}
+    async load(){
+      state.requests.push(this);
+      if(state.closeFails)throw Error("timeout");
+    }
+    async loadString(){
+      state.requests.push(this);
+      const {method,id,params}=JSON.parse(this.body);
+      this.rpc=params.name||method;
+      this.response={statusCode:state.fail===this.rpc ? 401 : 200,headers:{}};
+      if(method==="initialize"){
+        if(state.session)this.response.headers["mcp-session-id"]="s1";
+        return JSON.stringify({id,result:{protocolVersion:"2025-03-26"}});
+      }
+      if(method==="notifications/initialized")return "";
+      const content={
+        loon_status:{flowMode:"proxy",globalPolicy:state.node,startedAt:state.now-1000,
+          traffic:{directBytes:12,proxyBytes:1}},
+        loon_policy_list:{items:[]},loon_benchmark_node:{latencyMs:25}
+      };
+      return JSON.stringify({id,result:{structuredContent:content[this.rpc]}});
+    }
+  };
+  const load=new AsyncFunction(...Object.keys(env),source.slice(0,source.lastIndexOf("await main();"))+
+    "\nreturn {refresh,setup};");
+  state.run=async(manual=false,force=false)=>(await load(...Object.values(env))).refresh(manual,force);
+  state.setup=async input=>{
+    state.input=input;
+    return (await load(...Object.values(env))).setup();
+  };
+  return state;
+}
+
+test("默认半小时共享一次采集，提前唤醒不推迟刷新，旧缓存仍可用",async()=>{
+  const d=device(),due=d.now+30*60000;
+  const first=await d.run();
+  assert.equal(first.nextRefresh,due);
+  assert.equal(first.record.test.ms,25);
+  delete first.record.attemptAt;
+  d.cache=JSON.stringify(first.record);
+  d.requests=[];
+  d.now=due-1;
+  assert.equal((await d.run()).nextRefresh,due);
+  assert.equal(d.requests.length,0);
+  d.now=due;
+  await d.run();
+  assert.ok(d.requests.some(r=>r.rpc==="loon_status"));
+  const tests=()=>d.requests.filter(r=>r.rpc==="loon_benchmark_node").length;
+  assert.equal(tests(),0);
+  d.now+=30*60000;
+  await d.run();
+  assert.equal(tests(),1);
+  d.now++;
+  await d.run(true,true);
+  assert.equal(tests(),2);
+  d.node="B";
+  await d.run(true);
+  assert.equal(tests(),3);
+});
+
+test("自定义间隔校验、保存和恢复默认，手动刷新跳过等待",async()=>{
+  const d=device();
+  assert.equal(await d.setup("45"),true);
+  for(const value of ["4","1441","5.5","30m"])assert.equal(await d.setup(value),false);
+  assert.equal((await d.run()).nextRefresh,d.now+45*60000);
+  d.now+=30*60000;
+  d.requests=[];
+  await d.run();
+  assert.equal(d.requests.length,0);
+  assert.equal((await d.run(true)).nextRefresh,d.now+45*60000);
+  assert.ok(d.requests.length>0);
+  assert.equal(await d.setup(""),true);
+  assert.equal((await d.run()).nextRefresh,d.now+30*60000);
+});
+
+test("多个尺寸在同轮采集中启动时只初始化一次",async()=>{
+  const d=device();
+  const [first,second]=await Promise.all([d.run(),d.run()]);
+  assert.equal(first.nextRefresh,second.nextRefresh);
+  assert.equal(d.requests.filter(r=>r.rpc==="initialize").length,1);
+  assert.equal((await d.run()).record.test.ms,25);
+});
+
+test("鉴权失败保留上次读数与错误状态，无缓存时也不频繁重试",async()=>{
+  for(const empty of [true,false]){
+    const d=device();
+    if(!empty)await d.run();
+    d.fail="loon_status";
+    const failed=await d.run(true);
+    assert.equal(failed.issue,"鉴权");
+    d.now+=5*60000;
+    d.requests=[];
+    const again=await d.run();
+    assert.equal(again.issue,"鉴权");
+    assert.equal(again.record.stats?.md,empty?undefined:12);
+    assert.equal(again.nextRefresh,failed.nextRefresh);
+    assert.equal(d.requests.length,0);
+    d.fail=null;
+    d.now=failed.nextRefresh;
+    assert.equal((await d.run()).issue,undefined);
+    assert.ok(d.requests.length>0);
+  }
+});
+
+test("仅结束服务端分配的会话，采集或清理失败时保留原结果",async()=>{
+  for(const fail of [null,"notifications/initialized","loon_status"]){
+    const d=device();
+    d.fail=fail;
+    d.closeFails=true;
+    const result=await d.run();
+    assert.equal(result.issue,fail?"鉴权":undefined);
+    const end=d.requests.at(-1);
+    assert.equal(end.method,"DELETE");
+    assert.equal(end.url,"http://127.0.0.1:9270/mcp");
+    assert.equal(end.headers.Authorization,"Bearer test");
+    assert.equal(end.headers["Mcp-Session-Id"],"s1");
+    assert.equal(end.headers["MCP-Protocol-Version"],"2025-03-26");
+    assert.equal(end.headers.Connection,"close");
+    assert.equal(end.onRedirect(),null);
+    assert.equal(end.body,undefined);
+  }
+  const d=device();
+  d.session=false;
+  assert.equal((await d.run()).record.test.ms,25);
+  assert.ok(d.requests.every(r=>r.method==="POST"&&r.headers.Connection==="close"));
 });
