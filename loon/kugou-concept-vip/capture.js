@@ -3,13 +3,14 @@
 (function () {
   "use strict";
   var NATIVE_KEY = "kgcv.native.v1";
+  var STATE_KEY = "kgcv.claim.v1";
   var PROFILES = [
     { name: "Android Lite", salt: "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA" },
     { name: "Android 标准版", salt: "OIlwieks28dk2k092lksi2UIkp" },
     { name: "Web", salt: "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt", web: true }
   ];
-  function localDay() {
-    var d = new Date();
+  function localDay(d) {
+    if (!d) d = new Date();
     return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
   }
   function header(name) {
@@ -89,7 +90,8 @@
     var recapture = typeof $argument === "undefined" || String($argument) === "true";
     var previous;
     try { previous = JSON.parse($persistentStore.read(NATIVE_KEY) || "null"); } catch (_) { previous = null; }
-    if (!recapture && previous && previous.record && (previous.record.algorithm === "Web" || previous.claim)) return;
+    var ready = previous && previous.record && (previous.record.algorithm === "Web" || previous.claim);
+    if (!recapture && ready && method !== "POST") return;
     if (Number($response.status) !== 200 || typeof $response.body !== "string" || $response.body.length >= 262144) return;
     var response = JSON.parse($response.body);
     if (!response || Number(response.status) !== 1 || Number(response.error_code || 0) !== 0 || Number(response.errcode || 0) !== 0) return;
@@ -106,14 +108,14 @@
         var pairs = Object.keys(params).sort().map(function (key) { return key + "=" + params[key]; });
         if (profile.web) pairs.sort();
         if (md5(profile.salt + pairs.join("") + body + profile.salt) === signature.toLowerCase()) {
-          var result = learn(route[1], method, params, body, profile.name, previous, recapture);
+          var result = learn(route[1], method, params, body, profile.name, previous, recapture, ready);
           if (result) console.log(result);
           return;
         }
       }
     }
   }
-  function learn(path, method, params, body, algorithm, previous, recapture) {
+  function learn(path, method, params, body, algorithm, previous, recapture, alreadyReady) {
     var kind = path === "/youth/v1/activity/get_month_vip_record" && method === "GET" ? "record" :
       path === "/youth/v1/recharge/receive_vip_listen_song" && method === "POST" ? "claim" : "";
     if (!kind) return "";
@@ -140,6 +142,23 @@
     var identity = {};
     common.forEach(function (k) { identity[k] = params[k]; });
     var sameIdentity = previous && previous.identity && common.every(function (key) { return previous.identity[key] === identity[key]; });
+    // Even with recapture off, a verified App claim can update the clock without replacing credentials.
+    if (kind === "claim" && (recapture || !previous || (previous.identity &&
+        previous.identity.userid === identity.userid && previous.identity.mid === identity.mid))) {
+      var state;
+      try { state = JSON.parse($persistentStore.read(STATE_KEY) || "null"); } catch (_) { state = null; }
+      var now = Date.now(), today = localDay(new Date(now));
+      if (!state || state.userid !== identity.userid || state.date !== today || state.status !== "confirmed" || !state.claimedAt) {
+        if (!$persistentStore.write(JSON.stringify({ userid: identity.userid, date: today,
+          status: "confirmed", claimedAt: now }), STATE_KEY)) return "领取时间保存失败";
+        if (alreadyReady && !recapture) {
+          var next = new Date(now + 24 * 60 * 60 * 1000);
+          $notification.post("酷狗概念版", "已同步 App 领取时间",
+            "下次可领取时间约为 " + localDay(next) + " " + next.toTimeString().slice(0, 8) + "。");
+        }
+      }
+    }
+    if (!recapture && alreadyReady) return "";
     if (!recapture && previous && (!sameIdentity || previous[kind])) return "";
     if (!sameIdentity) previous = { version: 1, identity: identity };
     var savedParams = {};

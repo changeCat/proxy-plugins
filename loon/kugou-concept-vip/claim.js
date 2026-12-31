@@ -1,10 +1,15 @@
-/* global $httpClient, $persistentStore, $notification, $done, $argument, $request, console */
+/* global $httpClient, $persistentStore, $notification, $done, $argument, $request, console, setTimeout */
 (function () {
   "use strict";
   var AUTH_KEY = "kgcv.auth.v1";
   var NATIVE_KEY = "kgcv.native.v1";
   var STATE_KEY = "kgcv.claim.v1";
   var REFRESH_KEY = "kgcv.refresh.v1";
+  var DAY = 24 * 60 * 60 * 1000;
+  var CHECK_INTERVAL = 30 * 60 * 1000;
+  var action = typeof $argument === "undefined" ? "" : $argument;
+  var manual = action === "manual";
+  var queryOnly = action === "query";
   var SALT = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA";
   var BASE_URL = "https://gateway.kugou.com";
   function read(key) {
@@ -14,13 +19,54 @@
   function write(key, value) {
     if (!$persistentStore.write(JSON.stringify(value), key)) throw new Error("本地状态保存失败");
   }
-  function todayLocal() {
-    var d = new Date();
+  function todayLocal(at) {
+    var d = at == null ? new Date() : new Date(at);
     return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+  function localTime(at) {
+    var d = new Date(at);
+    return todayLocal(at) + " " + [d.getHours(), d.getMinutes(), d.getSeconds()].map(function (v) {
+      return String(v).padStart(2, "0");
+    }).join(":");
+  }
+  function nextTime(state) {
+    if (state.status === "confirmed" && Number.isFinite(state.claimedAt)) return state.claimedAt + DAY;
+    if (state.status === "cooldown" && Number.isFinite(state.retryAt)) return state.retryAt;
+    return 0;
+  }
+  function nextHint(state) {
+    return nextTime(state) ? "下次可领取时间约为 " + localTime(nextTime(state)) + "。" : "";
+  }
+  function uncertain(state, userid, today) {
+    return state && state.userid === userid && state.status === "uncertain" &&
+      (state.date === today || state.attemptedAt + DAY > Date.now());
+  }
+  function blocked(state, userid, today) {
+    if (!state || state.userid !== userid || queryOnly) return false;
+    if (state.status === "confirmed" && state.date === today) {
+      if (manual) notify("今天已确认领取，跳过重复请求。" + nextHint(state));
+      return true;
+    }
+    if (nextTime(state) > Date.now()) {
+      if (manual) notify(state.status === "cooldown" ? "领取冷却中，下次检查时间 " + localTime(state.retryAt) + "。" :
+        "距离上次领取未满 24 小时。" + nextHint(state));
+      return true;
+    }
+    return !manual && uncertain(state, userid, today) && state.checked;
   }
   function notify(message) {
     console.log("酷狗每日 VIP：" + message);
     $notification.post("酷狗概念版每日 VIP", todayLocal(), message);
+  }
+  function warn(reason, message) {
+    // A broken configuration should not send the same alert every half hour.
+    if (!manual && !queryOnly) {
+      var key = "kgcv.notice.v1";
+      var last = read(key);
+      if (last && last.date === todayLocal() && last.reason === reason) return;
+      $persistentStore.write(JSON.stringify({ date: todayLocal(), reason: reason }), key);
+    }
+    notify(message);
   }
 
   // RFC 1321 MD5 for captured request signing profiles.
@@ -102,6 +148,16 @@
     var safeStatus = /^(?:0|1)$/.test(String(status)) ? String(status) : "未知";
     return "status=" + safeStatus + "，错误码=" + String(code(value)) + "，说明：" + safeMessage(value, auth);
   }
+  // Only explicit timing rejections are safe to retry. A generic error or timeout is ambiguous.
+  function isCooldown(value) {
+    if (!value || !(value.status === 0 || value.status === "0")) return false;
+    var message = value.error_msg || value.errmsg || value.msg || value.message || value.error;
+    if (typeof message !== "string") return false;
+    var text = message.replace(/\s/g, "");
+    return /(?:未满|不足|不到|未到|未超过|未达|领取间隔不能少于)24小时/.test(text) ||
+      /24小时(?:内(?:只|仅)(?:能|可)领取(?:一|1)次|后(?:再来|再|才能|可再次|可)领取)/.test(text) ||
+      /领取时间未到|未到领取时间|领取冷却中/.test(text);
+  }
   function dateOf(item) {
     if (typeof item === "string") {
       var direct = item.match(/^\d{4}-\d{2}-\d{2}/);
@@ -117,10 +173,25 @@
     }
     return null;
   }
+  function recordTime(item, date) {
+    var values = typeof item === "string" ? [item] : item && [item.receive_time, item.claim_time,
+      item.receive_date, item.claim_date, item.receive_day, item.date, item.day];
+    if (!values) return 0;
+    for (var i = 0; i < values.length; i++) {
+      var text = String(values[i] || "");
+      if (date && /^\d\d:\d\d(:\d\d)?$/.test(text)) text = date + "T" + text;
+      var at;
+      if (/^\d{10}(\d{3})?$/.test(text)) at = Number(text) * (text.length === 10 ? 1000 : 1);
+      else if (/^\d{4}-\d\d-\d\d[ T]\d\d:\d\d/.test(text)) at = Date.parse(text.replace(" ", "T"));
+      else continue; // A calendar day alone is not a midnight claim.
+      if (at > 0 && at <= Date.now()) return at;
+    }
+    return 0;
+  }
   function recordState(value, today) {
-    if (!ok(value)) return "unknown";
+    if (!ok(value)) return { status: "unknown" };
     var data = value.data;
-    if (!data || typeof data !== "object") return "unknown";
+    if (!data || typeof data !== "object") return { status: "unknown" };
     var arrays = [];
     var stack = [data];
     var examined = 0;
@@ -134,14 +205,21 @@
         } else if (current[key] && typeof current[key] === "object") stack.push(current[key]);
       });
     }
-    var dates = [];
-    arrays.forEach(function (list) { list.forEach(function (item) { var date = dateOf(item); if (date) dates.push(date); }); });
-    if (dates.indexOf(today) >= 0) return "claimed";
-    if (dates.length > 0) return "unclaimed";
+    var dates = [], latest = 0;
+    arrays.forEach(function (list) { list.forEach(function (item) {
+      var date = dateOf(item);
+      var at = recordTime(item, date);
+      if (at) {
+        latest = Math.max(latest, at);
+        if (!date || typeof item === "string") date = todayLocal(at);
+      }
+      if (date) dates.push(date);
+    }); });
+    if (dates.length) return { status: dates.indexOf(today) >= 0 ? "claimed" : "unclaimed", latest: latest };
     var count = [data.claimed_days, data.total, data.count, data.vip_num].filter(function (v) { return v != null; });
-    if (count.length && count.every(function (v) { return Number(v) === 0; })) return "unclaimed";
-    if (arrays.length && arrays.every(function (list) { return list.length === 0; })) return "unclaimed";
-    return "unknown";
+    if (count.length && count.every(function (v) { return Number(v) === 0; })) return { status: "unclaimed" };
+    if (arrays.length && arrays.every(function (list) { return list.length === 0; })) return { status: "unclaimed" };
+    return { status: "unknown" };
   }
 
   function nativeRequest(config, kind, identity, today) {
@@ -259,45 +337,54 @@
         !/^[^\s;&]{8,512}$/.test(auth.token || "") || !/^[A-Za-z0-9._~-]{6,128}$/.test(auth.mid || "") ||
         !/^[A-Za-z0-9._~-]{1,128}$/.test(auth.dfid || "") || !/^[A-Za-z0-9._~-]{1,128}$/.test(auth.uuid || "") ||
         !/^\d{1,8}$/.test(auth.srcappid || "") || !/^\d{1,8}$/.test(auth.clientver || "")) {
-      notify("已保存的配置不完整，请开启“重新捕获配置”并打开 VIP 领取记录页。"); return;
+      warn("invalid", "已保存的配置不完整，请开启“重新捕获配置”并打开 VIP 领取记录页。"); return;
     }
-    if (!native.record) { notify("请打开酷狗概念版 VIP 领取记录页，插件会自动保存查询配置。"); return; }
+    if (!native.record) { warn("record", "请打开酷狗概念版 VIP 领取记录页，插件会自动保存查询配置。"); return; }
     var current = read(AUTH_KEY);
     if (current && current.appid === "3114" && current.userid && current.userid !== auth.userid) {
-      notify("已保存的配置属于不同账号，请开启“重新捕获配置”并打开目标账号的 VIP 领取记录页。"); return;
+      warn("account", "已保存的配置属于不同账号，请开启“重新捕获配置”并打开目标账号的 VIP 领取记录页。"); return;
     }
     var today = todayLocal();
-    var queryOnly = typeof $argument !== "undefined" && $argument === "query";
     var state = read(STATE_KEY);
-    if (!queryOnly && state && state.userid === auth.userid && state.date === today && state.status === "confirmed") {
-      notify("今天已确认领取，跳过重复请求。"); return;
-    }
+    if (blocked(state, auth.userid, today)) return;
     console.log("使用 App 已验签配置：月度查询=" + native.record.algorithm + "；appid=" + auth.appid + "；clientver=" + auth.clientver +
       "；uuid/srcappid 已保留；领取配置=" + (native.claim ? "已保存" : "尚未保存"));
     var record;
     try { record = await nativeRequest(native.record, "record", auth, today); }
-    catch (_) { notify("App 配置的月度记录查询失败，本次未领取。"); return; }
+    catch (_) { warn("network", "App 配置的月度记录查询失败，本次未领取。"); return; }
     var before = recordState(record, today);
-    if (before === "unknown") {
-      notify(ok(record) ? "App 配置查询成功，但记录结构尚未识别，本次未领取。" : "App 配置查询被拒绝：" + failureDetail(record, auth) + "。若登录已失效，请开启后台凭证更新并打开概念版；App 要求登录时先重新登录。"); return;
+    if (before.status === "unknown") {
+      if (ok(record)) warn("format", "App 配置查询成功，但记录结构尚未识别，本次未领取。");
+      else warn("query-" + code(record), "App 配置查询被拒绝：" + failureDetail(record, auth) + "。若登录已失效，请开启后台凭证更新并打开概念版；App 要求登录时先重新登录。");
+      return;
     }
-    if (queryOnly) { notify("App 配置查询成功：" + (before === "claimed" ? "今天已领取" : "今天未领取") + "。本次仅查询。"); return; }
-    if (before === "claimed") {
-      write(STATE_KEY, { userid: auth.userid, date: today, status: "confirmed" }); notify("远端记录显示今天已领取。"); return;
-    }
-    // Re-read after the asynchronous query so overlapping runs see a pending claim.
+    if (queryOnly) { notify("App 配置查询成功：" + (before.status === "claimed" ? "今天已领取" : "今天未领取") + "。本次仅查询。"); return; }
+    // An App claim or another run may have completed while the query was in flight.
     state = read(STATE_KEY);
-    if (state && state.userid === auth.userid && state.date === today && state.status === "uncertain") {
-      notify("今天的领取结果曾不明确，不重复提交。"); return;
+    if (today !== todayLocal() || blocked(state, auth.userid, today)) return;
+    var active = read(NATIVE_KEY);
+    if (!active || !active.identity || active.identity.userid !== auth.userid) return;
+    if (before.status === "claimed" || (before.latest + DAY > Date.now() && !uncertain(state, auth.userid, today))) {
+      var confirmed = { userid: auth.userid, date: before.status === "claimed" ? today : todayLocal(before.latest), status: "confirmed" };
+      if (before.latest && todayLocal(before.latest) === confirmed.date) confirmed.claimedAt = before.latest;
+      write(STATE_KEY, confirmed);
+      if (manual || before.status === "claimed") notify((before.status === "claimed" ?
+        "远端记录显示今天已领取。" : "距离上次领取未满 24 小时。") + nextHint(confirmed));
+      return;
     }
-    if (state && state.userid === auth.userid && state.date === today && state.status === "confirmed") {
-      notify("今天已确认领取，跳过重复请求。"); return;
+    if (uncertain(state, auth.userid, today)) {
+      if (manual) notify("上次领取结果不明确，不重复提交。");
+      else if (!state.attemptedAt || Date.now() - state.attemptedAt > 120000) {
+        state.checked = true;
+        write(STATE_KEY, state);
+      }
+      return;
     }
     var claimConfig = native.claim;
     var tryingWeb = !claimConfig;
     if (tryingWeb) {
       if (native.record.algorithm !== "Web") {
-        notify("请在 App 中领取一次 VIP 以完成配置。"); return;
+        warn("template", "请在 App 中领取一次 VIP 以完成配置。"); return;
       }
       // Both claim triggers reuse the verified Web session. Save the template after success.
       claimConfig = {
@@ -305,44 +392,64 @@
         params: Object.assign({}, auth, { source_id: "90139", receive_day: today }),
         body: "", timeUnit: native.record.timeUnit,
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        source: typeof $argument !== "undefined" && $argument === "manual" ? "manual" : "cron"
+        source: manual ? "manual" : "cron"
       };
       if (native.record.headers && native.record.headers["User-Agent"]) claimConfig.headers["User-Agent"] = native.record.headers["User-Agent"];
       console.log("今天未领取，使用已保存的 Web 会话首次领取。");
     }
-    write(STATE_KEY, { userid: auth.userid, date: today, status: "uncertain" });
+    var pending = { userid: auth.userid, date: today, status: "uncertain", attemptedAt: Date.now() };
+    write(STATE_KEY, pending);
     var result;
     try { result = await nativeRequest(claimConfig, "claim", auth, today); }
-    catch (_) { notify("领取请求未确认。今天仅复查远端记录，不重复提交。"); return; }
+    catch (_) { notify("领取请求未确认。24 小时内仅复查远端记录，不重复提交。"); return; }
+    state = read(STATE_KEY);
+    if (!state || state.userid !== auth.userid || state.status !== "uncertain" || state.attemptedAt !== pending.attemptedAt) return;
     if (ok(result)) {
-      write(STATE_KEY, { userid: auth.userid, date: today, status: "confirmed" });
+      var success = { userid: auth.userid, date: todayLocal(), status: "confirmed", claimedAt: Date.now() };
+      write(STATE_KEY, success);
+      var hint = nextHint(success);
       if (tryingWeb) {
         var latest = read(NATIVE_KEY);
         var fields = ["appid", "clientver", "token", "userid", "mid", "dfid", "uuid", "srcappid"];
         if (!latest || latest.version !== 1 || !latest.identity || fields.some(function (k) { return latest.identity[k] !== auth[k]; })) {
-          notify("Web 领取请求成功，但本地会话已改变，未保存领取配置。请核对当前账号配置。"); return;
+          notify("Web 领取请求成功，但本地会话已改变，未保存领取配置。请核对当前账号配置。" + hint); return;
         }
         if (!latest.claim) {
           claimConfig.verifiedAt = new Date().toISOString();
           latest.claim = claimConfig;
           try { write(NATIVE_KEY, latest); }
-          catch (_) { notify("当天 VIP 领取成功，领取配置保存失败。下次领取时会重新生成配置。"); return; }
+          catch (_) { notify("当天 VIP 领取成功，领取配置保存失败。下次领取时会重新生成配置。" + hint); return; }
         }
-        notify("当天 VIP 领取成功，领取配置已保存。"); return;
+        notify("当天 VIP 领取成功，领取配置已保存。" + hint); return;
       }
-      notify("当天 VIP 领取请求成功。");
-    } else notify("领取未确认：" + failureDetail(result, auth) + "。今天不会重复提交。");
+      notify("当天 VIP 领取请求成功。" + hint);
+    } else if (isCooldown(result)) {
+      var retryAt = Date.now() + CHECK_INTERVAL;
+      write(STATE_KEY, { userid: auth.userid, date: today, status: "cooldown", retryAt: retryAt });
+      if (manual) notify("尚未到领取时间，" + localTime(retryAt) + " 后可再核对。");
+    } else notify("领取未确认：" + failureDetail(result, auth) + "。24 小时内不会重复提交。");
   }
 
   async function run() {
-    if (typeof $argument !== "undefined" && $argument === "refresh") { await refreshFromRequest(); return; }
+    if (action === "refresh") { await refreshFromRequest(); return; }
     var native = read(NATIVE_KEY);
+    if (!manual && !queryOnly && native && native.identity) {
+      var state = read(STATE_KEY);
+      // Avoid missing the half-hour slot because yesterday's response arrived a few seconds after cron.
+      if (state && state.userid === native.identity.userid) {
+        var remaining = nextTime(state) - Date.now();
+        if (remaining > 0 && remaining <= 45000 && typeof setTimeout === "function") {
+          await new Promise(function (resolve) { setTimeout(resolve, remaining + 250); });
+          native = read(NATIVE_KEY);
+        }
+      }
+    }
     if (native && native.version === 1) { await runNative(native); return; }
-    notify("尚未保存签到配置。请打开酷狗概念版 VIP 领取记录页，插件会自动保存配置。");
+    warn("missing", "尚未保存签到配置。请打开酷狗概念版 VIP 领取记录页，插件会自动保存配置。");
   }
 
   run().catch(function (_) {
-    if (typeof $argument !== "undefined" && $argument === "refresh") console.log("后台凭证更新未完成；未输出原始请求数据。");
-    else notify("脚本执行异常，请查看 Loon 状态；今天不会自动重试领取。");
+    if (action === "refresh") console.log("后台凭证更新未完成；未输出原始请求数据。");
+    else warn("script", "脚本执行异常，请查看 Loon 状态并核对领取记录。");
   }).then(function () { if (typeof $request !== "undefined" && $request) $done({}); else $done(); });
 }());
